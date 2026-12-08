@@ -7,6 +7,8 @@ html{
 }
 
 body{
+    --control-ink: #0b2728;
+    --secondary-ink: #21340f;
     height: 100vh;
     display: flex;
     flex-direction: column;
@@ -50,7 +52,7 @@ body{
 .product-name{
     text-align:center;
     margin-top:0.875em;
-    color:rgb(255, 255, 255);
+    color: var(--control-ink);
 }
 .product-name p{
     font-weight: 500;
@@ -304,10 +306,6 @@ sup {
     margin-top: 22px;
     gap:3px;
 }
-#forward,
-#backward{
-    width:30px;
-}
 button:hover{
     cursor:pointer;
 }
@@ -321,9 +319,10 @@ button{
 button:active{
     transform: scale(0.91);
 }
-.button-container{
-    display:flex;
-    width:60px;
+button:focus-visible{
+    outline: 2px solid #fff;
+    outline-offset: 1px;
+    box-shadow: 0 0 0 4px var(--control-ink);
 }
 .operator{
     background-color:rgb(66, 79, 85);
@@ -346,7 +345,7 @@ button:active{
     font-weight: bold;
 }
 .NaN{
-    color:white;
+    color: var(--control-ink);
     font-size:0.813em;
     font-weight:bold;
     background-color:rgb(122, 180, 180);
@@ -358,10 +357,13 @@ button:active{
     box-shadow: 0 3px 0 rgb(80, 120, 120), 0 4px 8px rgba(0,0,0,0.45);
 }
 .NaN:active{
-    background-color:rgb(91, 134, 134);
+    background-color: #72a1a1;
     box-shadow: 0 1px 0 rgb(80, 120, 120), 0 1px 3px rgba(0,0,0,0.35);
 }
 .navigation-arrow{
+    display: grid;
+    place-items: center;
+    padding: 0;
     background-color:rgb(66, 79, 85);
     border: none;
     box-shadow: 0 3px 0 rgb(35, 44, 46), 0 4px 6px rgba(0,0,0,0.4);
@@ -369,6 +371,17 @@ button:active{
     font-size:1.375em;
     font-weight: bold;
 }
+.navigation-arrow::before{
+    content: "";
+    width: 5px;
+    height: 5px;
+    border: solid currentColor;
+    border-width: 1.5px 1.5px 0 0;
+    transform: translateX(-1px) rotate(45deg);
+}
+#up::before { transform: translateY(1px) rotate(-45deg); }
+#left::before { transform: translateX(1px) rotate(-135deg); }
+#down::before { transform: translateY(-1px) rotate(135deg); }
 .navigation-arrow:hover{
     background-color:rgb(76, 91, 97);
     box-shadow: 0 3px 0 rgb(35, 44, 46), 0 4px 8px rgba(0,0,0,0.5);
@@ -430,7 +443,7 @@ button:active{
     font-weight: bold;
 }
 .decimal{
-    font-size: 1.500em;
+    font-size: 1.125em;
 }
 .color-selector{
     display:flex;
@@ -588,13 +601,43 @@ button:active{
     }
 }
 
+@media screen and (max-width:386px){
+    .outer-border { width: calc(100% - 8px); }
+    .inner-border { width: calc(100% - 24px); }
+    .calculator { width: 100%; }
+    .screen-display { width: calc(100% - 24px); box-sizing: border-box; }
+    .previous-display { width: auto; }
+    .calculator-display { width: auto; margin-inline: 8px; }
+    .row-1 { margin-inline: 8px; align-items: center; gap: 5px; }
+    .column-1 {
+        flex: 3;
+        margin: 0;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .column-2 { flex: 2; min-width: 0; }
+    .design { width: auto; margin-left: 0; }
+    .row-2 {
+        width: auto;
+        margin-inline: 8px;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+    }
+    .column-1 button, .row-2 button { width: 100%; min-width: 0; }
+    button[data-action="exponent"] .second-label,
+    .variable-key .second-label { white-space: normal; }
+}
+
 /* === Dual-function button labels === */
 .second-label {
     display: block;
-    font-size: 0.62em;
+    font-size: 0.6875rem;
     line-height: 1;
-    color: #dbf78d;
-    font-weight: normal;
+    color: var(--secondary-ink);
+    font-weight: 600;
+    white-space: nowrap;
+}
+.operator .second-label,
+.calculator-tool-btn .second-label {
+    color: #e1f4ad;
 }
 .primary-label {
     display: block;
@@ -609,14 +652,21 @@ button:has(.primary-label) {
     padding: 2px 3px;
 }
 .second-label { order: -1; }
-body.second-active .second-label  { font-size: 1em; font-weight: bold; order: 0; }
+.variable-key .primary-label { font-size: 0.6875rem; white-space: normal; }
+body.second-active .second-label  { font-size: 0.84rem; font-weight: bold; order: 0; }
+body.second-active [data-action="exponent"] .second-label { font-size: 0.6875rem; }
 body.second-active .primary-label { display: none; }
-#secondBtn.active {
+#secondBtn.active,
+body[data-colorway="pink"] #secondBtn.active {
     background-color: #d4a017;
     box-shadow: 0 1px 0 #a07800, 0 1px 3px rgba(0,0,0,0.4);
 }
 
 /* === Pink colorway via CSS attribute (replaces inline JS styles) === */
+body[data-colorway="pink"] {
+    --control-ink: #3b1424;
+    --secondary-ink: #401729;
+}
 body[data-colorway="pink"] #outer        { border-top-color: pink; }
 body[data-colorway="pink"] #inner-color  { background-color: pink; }
 body[data-colorway="pink"] #screen       { border-color: rgb(175, 134, 141); }
@@ -657,7 +707,6 @@ body[data-colorway="pink"] #secondBtn:active {
     user-select: none;
 }
 .second-screen.hidden { display: none; }
-
 @media screen and (max-width:380px){
     .second-screen {
         left: 8px;
@@ -721,11 +770,57 @@ body[data-colorway="pink"] #secondBtn:active {
 }
 .ss-result.error { font-size: 1.2em; color: rgb(140, 20, 20); }
 
-/* === Second screen toggle button === */
-.second-screen-btn {
-    display: block;
+.lcd-history {
+    color: rgb(30, 55, 30);
+    white-space: nowrap;
+}
+.lcd-history-expression { text-align: left; }
+.lcd-history-result { text-align: right; }
+.lcd-history .frac-n, .lcd-history .frac-d { font-size: 0.75em; }
+.screen-display.multiview .indicators-display { flex-shrink: 0; }
+.screen-display.multiview .lcd-history {
+    overflow: hidden;
+    margin-inline: 10px 8px;
+    padding-block-end: 2px;
+    font-size: 1rem;
+}
+.screen-display.multiview .previous-display {
+    flex: none;
+    min-height: 1.2em;
+    padding-block: 0;
+    font-size: 1rem;
+    text-align: left;
+}
+.screen-display.multiview .previous-display .frac-n,
+.screen-display.multiview .previous-display .frac-d { font-size: 0.75em; }
+.screen-display.multiview .calculator-display {
+    height: auto;
+    min-height: 1.2em;
+    width: auto;
+    margin-block: 0;
+    margin-inline: 10px 8px;
+    font-size: 1.1rem;
+}
+.screen-display.multiview .calculator-display:empty { display: none; }
+.screen-display.history-selected .previous-display { background: rgb(30 55 30 / 12%); }
+.second-screen.multiview .lcd-history {
+    overflow: hidden;
+    font-size: 1.35em;
+}
+.second-screen.multiview .ss-expression { text-align: left; }
+.second-screen.multiview .ss-result:empty { display: none; }
+
+/* === Calculator tools outside the keypad === */
+.calculator-tools {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: stretch;
+    gap: 8px;
     margin: 0 auto;
-    padding: 6px 18px;
+}
+.calculator-tool-btn {
+    padding: 6px 14px;
     background: rgb(60, 92, 92);
     color: white;
     border: none;
@@ -734,11 +829,37 @@ body[data-colorway="pink"] #secondBtn:active {
     font-size: 0.88em;
     width: auto;
     height: auto;
+    min-height: 36px;
     box-shadow: 0 2px 0 rgb(35, 60, 60), 0 3px 5px rgba(0,0,0,0.3);
     transition: transform 0.08s ease-out, box-shadow 0.08s ease-out;
 }
-.second-screen-btn:hover { background: rgb(75, 112, 112); }
-.second-screen-btn:active {
+.calculator-tool-btn:has(.primary-label) { min-width: 74px; }
+.calculator-tool-btn:hover { background: rgb(75, 112, 112); }
+.calculator-tool-btn:active {
     transform: scale(0.95);
     box-shadow: 0 1px 0 rgb(35, 60, 60), 0 1px 3px rgba(0,0,0,0.3);
+}
+
+/* Keep the keypad and controls available at the widget's minimum height. */
+@media screen and (max-height: 800px) {
+    .outer-border { zoom: 0.9; --min-key-label: 0.77rem; }
+}
+@media screen and (max-height: 710px) {
+    .outer-border { zoom: 0.82; --min-key-label: 0.84rem; }
+}
+@media screen and (max-height: 650px) {
+    .outer-border { zoom: 0.69; --min-key-label: 1rem; }
+    .calculator-keys button:has(.primary-label) { min-height: 46px; padding-block: 0; }
+    .calculator-keys button[data-action="exponent"] { min-height: 50px; }
+}
+@media screen and (max-height: 800px) {
+    .calculator-keys .second-label,
+    .calculator-keys .variable-key .primary-label,
+    body.second-active .calculator-keys [data-action="exponent"] .second-label {
+        font-size: var(--min-key-label);
+    }
+    body.second-active .calculator-keys .second-label {
+        font-size: max(0.84rem, var(--min-key-label));
+    }
+    .calculator-keys [data-action="exponent"] .second-label { white-space: normal; }
 }

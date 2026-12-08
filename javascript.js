@@ -19,10 +19,13 @@ class Evaluator {
     '-':    { precedence: 1, assoc: 'L' },
     '*':    { precedence: 2, assoc: 'L' },
     '/':    { precedence: 2, assoc: 'L' },
-    'frac': { precedence: 2, assoc: 'L' }, // n/d fraction bar — same as /
+    'frac': { precedence: 6, assoc: 'L' },
     'mixed':{ precedence: 1, assoc: 'L' }, // mixed-number join: unit + fraction (lower than frac)
     'int/': { precedence: 2, assoc: 'L' }, // integer division
+    'nPr':  { precedence: 2.5, assoc: 'L' },
+    'nCr':  { precedence: 2.5, assoc: 'L' },
     '^':    { precedence: 4, assoc: 'R' },
+    'nthroot': { precedence: 4, assoc: 'R' },
   };
   static UNARY_PREC = 3; // between * (2) and ^ (4), right-associative
   static TWO_ARG_FUNCS = new Set(['nthroot', 'nPr', 'nCr', 'round', 'min', 'max', 'gcd', 'lcm', 'remainder', 'randint', 'R_Pr', 'R_Pt', 'P_Rx', 'P_Ry']);
@@ -62,6 +65,14 @@ class Evaluator {
     return Evaluator._factorial(n) / (Evaluator._factorial(r) * Evaluator._factorial(n - r));
   }
 
+  static _nthRoot(index, value) {
+    if (index === 0 || (value < 0 && Math.abs(index % 2) !== 1))
+      throw new CalcError('DOMAIN ERROR');
+    if (value === 0 && index < 0) throw new CalcError('DIVIDE BY 0');
+    const root = Math.pow(Math.abs(value), 1 / index);
+    return value < 0 ? -root : root;
+  }
+
   static _applyOperator(op, a, b) {
     switch (op) {
       case '+': return a + b;
@@ -74,6 +85,9 @@ class Evaluator {
       case 'mixed':
         // unit + fractional part; the unit's sign carries the whole quantity (−1¾ = −(1+¾))
         return a < 0 ? a - b : a + b;
+      case 'nPr': return Evaluator._nPr(a, b);
+      case 'nCr': return Evaluator._nCr(a, b);
+      case 'nthroot': return Evaluator._nthRoot(a, b);
       case '^':
         if (a === 0 && b < 0)           throw new CalcError('DIVIDE BY 0');
         if (a < 0 && !Number.isInteger(b)) throw new CalcError('DOMAIN ERROR');
@@ -129,13 +143,22 @@ class Evaluator {
       case 'exp':      return Math.exp(a);
       case 'pow10':    return Math.pow(10, a);
       case 'factorial': return Evaluator._factorial(a);
-      case 'nthroot':
-        if (a === 0) throw new CalcError('DOMAIN ERROR');
-        if (b < 0 && !Number.isInteger(a)) throw new CalcError('DOMAIN ERROR');
-        return Math.pow(b, 1 / a);
+      case 'nthroot':   return Evaluator._nthRoot(a, b);
       case 'nPr':      return Evaluator._nPr(a, b);
       case 'nCr':      return Evaluator._nCr(a, b);
       case 'percent':  return a / 100;
+      case 'topercent': return a * 100;
+      case 'fractionDecimal': case 'improperMixed': return a;
+      case 'square':   return a * a;
+      case 'inverse':  return Evaluator._applyOperator('^', a, -1);
+      case 'angleDeg':  return Evaluator._fromRad(Evaluator._toRad(a, 'DEG'), mode);
+      case 'angleMin':  return Evaluator._fromRad(Evaluator._toRad(a / 60, 'DEG'), mode);
+      case 'angleSec':  return Evaluator._fromRad(Evaluator._toRad(a / 3600, 'DEG'), mode);
+      case 'angleRad':  return Evaluator._fromRad(a, mode);
+      case 'angleGrad': return Evaluator._fromRad(Evaluator._toRad(a, 'GRAD'), mode);
+      case 'toDms':
+        if (!Number.isFinite(Evaluator._angleInDegrees(a, mode))) throw new CalcError('OVERFLOW');
+        return a;
       case 'iPart':    return Math.trunc(a);
       case 'fPart':    return a - Math.trunc(a);
       case 'round':    return Math.round(a * Math.pow(10, b)) / Math.pow(10, b);
@@ -167,30 +190,66 @@ class Evaluator {
 
   // ----- Preprocessing -----
 
+  static _operandStart(tokens, end) {
+    let start = end - 1;
+    while (tokens[start]?.type === 'postfix-function') start--;
+    if (tokens[start]?.type !== 'rparen') return Math.max(start, 0);
+
+    let depth = 1;
+    while (start > 0 && depth > 0) {
+      start--;
+      if (tokens[start].type === 'rparen') depth++;
+      else if (tokens[start].type === 'lparen') depth--;
+    }
+    if (start > 0 && tokens[start - 1].type === 'function') start--;
+    return start;
+  }
+
   static _preprocess(tokens) {
     const out = [];
+    const angleOrder = { angleDeg: 1, angleMin: 2, angleSec: 3 };
     for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i];
       const prev = out[out.length - 1];
 
-      // Implicit multiplication: value followed by ( | function | constant
       if (prev) {
-        const prevIsVal = prev.type === 'number' || prev.type === 'constant' || prev.type === 'rparen';
-        const currNeedMul = t.type === 'lparen' || t.type === 'function' || t.type === 'constant';
+        const prevIsVal = ['number', 'constant', 'rparen', 'postfix-function'].includes(prev.type);
+        const currNeedMul = ['lparen', 'function', 'constant'].includes(t.type) ||
+          (t.type === 'number' && prev.type !== 'number');
         if (prevIsVal && currNeedMul) {
           out.push({ type: 'operator', value: '*' });
         }
       }
       out.push(t);
+      if (t.type !== 'postfix-function' || !angleOrder[t.value]) continue;
+
+      const start = Evaluator._operandStart(out, out.length - 1);
+      let order = angleOrder[t.value];
+      let grouped = false;
+      while (tokens[i + 1]?.type === 'number' && tokens[i + 2]?.type === 'postfix-function' &&
+             angleOrder[tokens[i + 2].value] > order) {
+        out.push({ type: 'operator', value: '+' }, tokens[i + 1], tokens[i + 2]);
+        i += 2;
+        order = angleOrder[tokens[i].value];
+        grouped = true;
+      }
+      // The leading minus or subtraction applies to the whole angle, including minutes and seconds.
+      if (grouped) {
+        out.splice(start, 0, { type: 'lparen' });
+        out.push({ type: 'rparen' });
+      }
     }
     return out;
   }
 
   // ----- Shunting-Yard -----
 
-  static _toRPN(tokens) {
+  static _toRPN(tokens, printMode) {
     const output = [];
     const ops = [];
+    const groups = [];
+    let expectingValue = true;
+    let pendingFunction = null;
 
     const topPrec = () => {
       const top = ops[ops.length - 1];
@@ -208,38 +267,65 @@ class Evaluator {
     };
 
     for (const t of tokens) {
+      if (pendingFunction && t.type !== 'lparen') throw new CalcError('SYNTAX ERROR');
       if (t.type === 'number' || t.type === 'constant') {
+        if (!expectingValue) throw new CalcError('SYNTAX ERROR');
         output.push(t);
+        expectingValue = false;
       } else if (t.type === 'function') {
+        if (!expectingValue) throw new CalcError('SYNTAX ERROR');
         ops.push(t);
+        pendingFunction = t.value;
       } else if (t.type === 'unary-minus') {
-        while (shouldPop(Evaluator.UNARY_PREC, 'R')) output.push(ops.pop());
+        if (!expectingValue) throw new CalcError('SYNTAX ERROR');
         ops.push(t);
       } else if (t.type === 'operator') {
+        if (expectingValue || !Object.prototype.hasOwnProperty.call(Evaluator.OPERATORS, t.value))
+          throw new CalcError('SYNTAX ERROR');
         const { precedence, assoc } = Evaluator.OPERATORS[t.value];
-        while (shouldPop(precedence, assoc)) output.push(ops.pop());
+        const associativity = printMode === 'CLASSIC' && t.value === '^' ? 'L' : assoc;
+        while (shouldPop(precedence, associativity)) output.push(ops.pop());
         ops.push(t);
+        expectingValue = true;
       } else if (t.type === 'lparen') {
+        if (!expectingValue) throw new CalcError('SYNTAX ERROR');
+        groups.push({ fn: pendingFunction, commas: 0 });
+        pendingFunction = null;
         ops.push(t);
       } else if (t.type === 'rparen') {
+        const group = groups.pop();
+        if (expectingValue || !group) throw new CalcError('SYNTAX ERROR');
         while (ops.length && ops[ops.length - 1].type !== 'lparen') {
           output.push(ops.pop());
         }
         if (!ops.length) throw new CalcError('SYNTAX ERROR');
         ops.pop(); // discard (
-        if (ops.length && ops[ops.length - 1].type === 'function') {
+        if (group.fn) {
+          const expectedCommas = Evaluator.TWO_ARG_FUNCS.has(group.fn) ? 1 : 0;
+          if (group.commas !== expectedCommas) throw new CalcError('SYNTAX ERROR');
           output.push(ops.pop());
         }
       } else if (t.type === 'comma') {
+        const group = groups[groups.length - 1];
+        if (expectingValue || !group || !Evaluator.TWO_ARG_FUNCS.has(group.fn) || group.commas !== 0)
+          throw new CalcError('SYNTAX ERROR');
+        group.commas++;
         while (ops.length && ops[ops.length - 1].type !== 'lparen') {
           output.push(ops.pop());
         }
         if (!ops.length) throw new CalcError('SYNTAX ERROR');
+        expectingValue = true;
       } else if (t.type === 'postfix-function') {
+        if (expectingValue) throw new CalcError('SYNTAX ERROR');
+        const precedence = ['topercent', 'toDms'].includes(t.value) ? 0 : 5;
+        while (shouldPop(precedence, 'L')) output.push(ops.pop());
         output.push(t);
+      } else {
+        throw new CalcError('SYNTAX ERROR');
       }
     }
 
+    if (expectingValue || groups.length) throw new CalcError('SYNTAX ERROR');
     while (ops.length) {
       if (ops[ops.length - 1].type === 'lparen') throw new CalcError('SYNTAX ERROR');
       output.push(ops.pop());
@@ -296,19 +382,19 @@ class Evaluator {
 
   // ----- Public API -----
 
-  static evaluate(tokens, angleMode, ansValue, memory = {}) {
+  static evaluate(tokens, angleMode, ansValue, memory = {}, printMode = 'MATHPRINT') {
     if (!tokens || !tokens.length) throw new CalcError('SYNTAX ERROR');
     const pre = Evaluator._preprocess(tokens);
-    const rpn = Evaluator._toRPN(pre);
+    const rpn = Evaluator._toRPN(pre, printMode);
     const result = Evaluator._evalRPN(rpn, angleMode, ansValue, memory);
-    if (!isFinite(result)) throw new CalcError('OVERFLOW');
-    if (isNaN(result))     throw new CalcError('DOMAIN ERROR');
+    if (Number.isNaN(result)) throw new CalcError('DOMAIN ERROR');
+    if (!Number.isFinite(result)) throw new CalcError('OVERFLOW');
     return result;
   }
 
   static formatResult(value) {
-    if (!isFinite(value)) throw new CalcError('OVERFLOW');
-    if (isNaN(value))     throw new CalcError('DOMAIN ERROR');
+    if (Number.isNaN(value)) throw new CalcError('DOMAIN ERROR');
+    if (!Number.isFinite(value)) throw new CalcError('OVERFLOW');
 
     const rounded = parseFloat(value.toPrecision(10));
     if (rounded === 0) return '0';
@@ -363,7 +449,7 @@ class Evaluator {
 
   static formatFraction({ whole, n, d, sign }) {
     const neg = sign < 0 ? '-' : '';
-    if (n === 0) return neg + whole;
+    if (n === 0) return neg + Math.abs(whole);
     if (whole === 0) return neg + n + '/' + d;
     return neg + whole + ' ' + n + '/' + d;
   }
@@ -373,14 +459,23 @@ class Evaluator {
       ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
-  static toDMS(degrees) {
-    const sign = degrees < 0 ? -1 : 1;
-    const d = Math.abs(degrees);
-    const deg = Math.floor(d);
-    const minF = (d - deg) * 60;
-    const min = Math.floor(minF);
-    const sec = parseFloat(((minF - min) * 60).toPrecision(8));
-    return (sign < 0 ? '-' : '') + deg + '°' + min + "'" + sec + '"';
+  static _angleInDegrees(value, mode) {
+    if (mode === 'RAD') return value * (180 / Math.PI);
+    if (mode === 'GRAD') return value * 0.9;
+    return value;
+  }
+
+  static toDMS(value, mode = 'DEG') {
+    const degrees = Evaluator._angleInDegrees(value, mode);
+    const absolute = Math.abs(degrees);
+    const deg = Math.floor(absolute);
+    const totalSeconds = (absolute - deg) * 3600;
+    const minute = Math.floor(totalSeconds / 60);
+    const remaining = totalSeconds - minute * 60;
+    const seconds = remaining < 1e-10 ? 0 : Number(remaining.toPrecision(7));
+    const minutes = minute + (seconds === 60 ? 1 : 0);
+    return (degrees < 0 ? '-' : '') + (deg + Math.floor(minutes / 60)) + '°' +
+      (minutes % 60) + "'" + (seconds % 60) + '"';
   }
 
   static formatFractionHTML({ whole, n, d, sign }) {
@@ -388,20 +483,21 @@ class Evaluator {
     const neg = sign < 0 ? '-' : '';
     const fv  = (a, b) =>
       `<span class="frac-v"><span class="frac-n">${e(a)}</span><span class="frac-d">${e(b)}</span></span>`;
-    if (n === 0) return neg + e(whole);
+    if (n === 0) return neg + e(Math.abs(whole));
     if (whole === 0) return neg + fv(n, d);
     return neg + e(whole) + fv(n, d);
   }
 
   // Returns { n, d, sign } for x = sign*(n/d)*π, or null if not a clean π multiple
   static toPiMultiple(x, maxDenom = 99) {
-    if (!isFinite(x) || isNaN(x) || x === 0) return null;
-    const ratio = x / Math.PI;
+    if (!Number.isFinite(x) || x === 0) return null;
+    const ratio = Math.abs(x) / Math.PI;
     const frac  = Evaluator.toFraction(ratio, maxDenom);
     if (!frac) return null;
     const impN = frac.whole * frac.d + frac.n;
-    if (impN === 0) return null;
-    return { n: impN, d: frac.d, sign: frac.sign };
+    // At large magnitudes a rounded x/π may look integral for unrelated inputs.
+    if (impN === 0 || impN > 1e6 || !Evaluator._matchesExact(ratio, impN / frac.d)) return null;
+    return { n: impN, d: frac.d, sign: x < 0 ? -1 : 1 };
   }
 
   static formatPiHTML({ n, d, sign }) {
@@ -414,38 +510,45 @@ class Evaluator {
     return neg + fv(nPart, d);
   }
 
-  // Returns { n, m, sign } for x = sign * n * √m (m square-free, m > 1), or null
+  static _matchesExact(value, candidate) {
+    return Math.abs(value - candidate) <= 8 * Number.EPSILON * Math.max(Math.abs(value), Math.abs(candidate));
+  }
+
+  // Returns x = sign * n * √m / d (m square-free), or null.
   static toSqrtForm(x) {
-    if (!isFinite(x) || isNaN(x) || x === 0) return null;
+    if (!Number.isFinite(x) || x === 0) return null;
     const sign = x < 0 ? -1 : 1;
-    const ax   = Math.abs(x);
-    const sq   = ax * ax;
-    const N    = Math.round(sq);
-    if (N <= 0 || Math.abs(sq - N) > 1e-8 * Math.max(N, 1)) return null;
+    const square = x * x;
+    if (square > 1e8) return null;
+    const frac = Evaluator.toFraction(square, 9999);
+    if (!frac) return null;
+    const numerator = frac.whole * frac.d + frac.n;
+    if (!numerator || !Evaluator._matchesExact(square, numerator / frac.d)) return null;
+    // √(a/b) = √(a*b)/b. Bound work before factoring, including rational forms.
+    let inside = numerator * frac.d;
+    if (!Number.isSafeInteger(inside) || inside > 1e8) return null;
 
-    // Perfect square → result is rational, let fraction display handle it
-    const sqrtN = Math.round(Math.sqrt(N));
-    if (sqrtN * sqrtN === N) return null;
-
-    // Factor out all perfect-square factors from N
     let outside = 1;
-    let inside  = N;
     for (let p = 2; p * p <= inside; p++) {
       while (inside % (p * p) === 0) {
-        inside  = Math.round(inside / (p * p));
+        inside /= p * p;
         outside *= p;
       }
     }
     if (inside === 1 || inside > 9999) return null;
-    return { n: outside, m: inside, sign };
+    const divisor = Evaluator._gcd(outside, frac.d);
+    const n = outside / divisor;
+    const d = frac.d / divisor;
+    return d === 1 ? { n, m: inside, sign } : { n, m: inside, sign, d };
   }
 
-  static formatSqrtHTML({ n, m, sign }) {
+  static formatSqrtHTML({ n, m, sign, d = 1 }) {
     const e      = Evaluator._esc;
     const neg    = sign < 0 ? '-' : '';
     const radical = `√<span class="radical-content">${e(m)}</span>`;
-    if (n === 1) return neg + radical;
-    return neg + e(n) + radical;
+    const numerator = (n === 1 ? '' : e(n)) + radical;
+    if (d === 1) return neg + numerator;
+    return `${neg}<span class="frac-v"><span class="frac-n">${numerator}</span><span class="frac-d">${e(d)}</span></span>`;
   }
 }
 
@@ -462,13 +565,23 @@ const SECOND_MAP = {
   math:          'cbrt',
   'n/d':         'und',
   exponent:      'nd-und',
-  'toggle-display': 'F↔D',
+  table:         'F↔D',
   'open-paren':  'percent',
   'close-paren': 'topercent',
   'negative':    'ans',
   'probability': 'angle-menu',
   'delete':      'ins',
-  'data':        'rcl',
+  data:          'stats',
+  sto:           'rcl',
+  variables:     'clear-variables',
+  division:      'constant-operation',
+  addition:      'contrast-up',
+  subtraction:   'contrast-down',
+  on:            'off',
+  zero:          'reset',
+  left:          'start-of-expression',
+  right:         'end-of-expression',
+  up:            'history-up',
   'decimal':     'comma',
   pi:            'hyp',
   power:         'xroot',
@@ -493,10 +606,22 @@ class Calculator {
     this.isOff          = false;
     this.rawValue       = null;
     this.cursorPos      = 0;
+    this.numberOffset   = null;
+    this.insertActive   = false;
     this.fracDisplay    = true;
     this.fracMixed      = false;
-    this.dmsMode        = false;
+    this.presentation   = null;
+    this.resultDmsMode  = null;
     this.menuState      = null;
+    this.notation       = 'NORM';
+    this.decimalPlaces  = null;
+    this.printMode      = 'MATHPRINT';
+    this.contrast       = 0;
+    this.dataTools      = null;
+    this.variablePos   = null;
+    this.historyDraft  = null;
+    this.constantOperation = null;
+    this.constantDraft = null;
     this.displayManager = null;
     this.secondScreen   = null;
   }
@@ -506,21 +631,30 @@ class Calculator {
   handleKey(action, raw) {
     if (this.isOff && action !== 'on') return;
 
-    if (this.menuState) { this._handleMenuKey(action, raw); return; }
-
-    if (!action) {
-      const d = (raw || '').trim();
-      if (/^\d$/.test(d)) this._inputDigit(d);
-      return;
-    }
-
+    const digit = (raw || '').trim();
+    if (!action && digit === '0') action = 'zero';
     const effective = (this.secondActive && SECOND_MAP[action]) ? SECOND_MAP[action] : action;
 
     if (this.secondActive && action !== '2nd') {
-      this.secondActive = false;
-      document.body.classList.remove('second-active');
-      const btn = document.getElementById('secondBtn');
-      if (btn) btn.classList.remove('active');
+      this._setSecond(false);
+      this._notify();
+    }
+
+    if (this.menuState && effective !== '2nd') { this._handleMenuKey(effective, raw); return; }
+    if (this.dataTools?.active && !['2nd', 'quit', 'off', 'on', 'reset', 'contrast-up', 'contrast-down'].includes(effective)) {
+      if (this.dataTools.handleKey(effective, raw)) { this._notify(); return; }
+    }
+    if (effective !== 'variables') this.variablePos = null;
+    if (this.historyDraft && !['up', 'down', 'history-up', 'calculate', '2nd', 'toggle-display', 'F↔D'].includes(effective)) {
+      this._restoreHistoryDraft();
+    }
+    if (!effective) {
+      if (/^\d$/.test(digit)) this._inputDigit(digit);
+      return;
+    }
+    if (!['decimal', 'zero', 'delete', 'left', 'right', 'ins', '2nd'].includes(effective)) {
+      this.numberOffset = null;
+      this.insertActive = false;
     }
 
     // HYP mode: redirect trig functions to their hyperbolic equivalents
@@ -540,27 +674,36 @@ class Calculator {
     switch (action) {
       case 'on':               this._on();                          break;
       case 'off':              this._off();                         break;
-      case 'clear':            this.clear();                        break;
+      case 'clear':            this._clearKey();                    break;
       case 'delete':           this._delete();                      break;
-      case 'calculate':        this._calculate();                   break;
+      case 'calculate':        this._runCalculation();              break;
       case '2nd':              this._toggleSecond();                break;
-      case 'mode':             this._cycleAngleMode();              break;
+      case 'mode':             this._openModeMenu();                break;
       case 'up':               if (!this._fracUp())   this._navigateHistory('up');   break;
       case 'down':             if (!this._fracDown()) this._navigateHistory('down'); break;
+      case 'history-up':       this._navigateHistory('up');         break;
       case 'left':             this._cursorLeft();                  break;
       case 'right':            this._cursorRight();                 break;
-      case 'forward':          this.justCalculated ? this._toggleFracDisplay() : this._cursorLeft();  break;
-      case 'backward':         this.justCalculated ? this._toggleFracDisplay() : this._cursorRight(); break;
+      case 'start-of-expression': this._moveToBoundary(0);          break;
+      case 'end-of-expression': this._moveToBoundary(this.tokens.length); break;
       case 'percent':          this._inputPostfix('percent');       break;
       case 'topercent':        this._toPercent();                   break;
       case 'ans':              this._inputConstant('Ans');          break;
       case 'und':              this._inputMixed();                  break;
-      case 'nd-und':           this._toggleFracMixed();             break;
-      case 'ins':              /* INS not yet implemented */        break;
-      case 'quit':             this.menuState = null; this._notify(); break;
+      case 'nd-und':           this._inputFormatConversion('improperMixed'); break;
+      case 'ins':              this._startInsertion();              break;
+      case 'quit':             this._quit();                        break;
       case 'comma':            this._inputComma();                  break;
-      case 'data':             this._openStoMenu();                 break;
+      case 'data': case 'stats': case 'table': this.dataTools?.open(action); this._notify(); break;
+      case 'zero':             this._inputDigit('0');               break;
+      case 'sto':              this._openStoMenu();                 break;
       case 'rcl':              this._openRclMenu();                 break;
+      case 'variables':        this._selectVariable();              break;
+      case 'clear-variables':  this._confirm('CLEAR VAR', () => this._clearVariables()); break;
+      case 'reset':            this._confirm('RESET', () => this._reset(), true); break;
+      case 'constant-operation': this._toggleConstantOperation();  break;
+      case 'contrast-up':      this._changeContrast(1);             break;
+      case 'contrast-down':    this._changeContrast(-1);            break;
       case 'angle-menu':       this._openAngleMenu();               break;
       case 'addition':         this._inputOperator('+');            break;
       case 'subtraction':      this._inputOperator('-');            break;
@@ -591,7 +734,7 @@ class Calculator {
       case 'probability':      this._openPrbMenu();                 break;
       case 'math':             this._openMathMenu();                break;
       case 'toggle-display':   this._toggleFracDisplay();           break;
-      case 'F↔D':             this._toggleFracDisplay();           break;
+      case 'F↔D':             this._inputFormatConversion('fractionDecimal'); break;
       case 'hyp':              this._toggleHyp();                  break;
       case 'xroot':            this._inputXRoot();                  break;
       case 'sinh':             this._inputFunction('sinh');         break;
@@ -611,14 +754,12 @@ class Calculator {
     if (this.justCalculated) {
       this.tokens = []; this.result = null; this.justCalculated = false; this.cursorPos = 0;
     }
+    if (this._editNumberAtCursor(d)) return;
 
     const prev = this.tokens[this.cursorPos - 1];
     const next = this.tokens[this.cursorPos];
 
-    if (prev && prev.type === 'unary-minus') {
-      this.tokens.splice(this.cursorPos - 1, 1, { type: 'number', value: '-' + d });
-      // cursorPos unchanged: removed 1, inserted 1 at same index, cursor stays after it
-    } else if (prev && prev.type === 'number') {
+    if (prev && prev.type === 'number') {
       if (prev.value === '0') prev.value = d;
       else prev.value += d;
     } else if (next && next.type === 'number') {
@@ -704,28 +845,6 @@ class Calculator {
     this._notify();
   }
 
-  // Index where the operand ending just before `end` begins: a single number/constant,
-  // or a parenthesised group / function call (e.g. (2+3), sin(x)). Used to scope the
-  // numerator when n/d is pressed after a value.
-  _operandStart(end) {
-    const t = this.tokens;
-    const pv = t[end - 1];
-    if (!pv) return end;
-    if (pv.type === 'number' || pv.type === 'constant' || pv.type === 'postfix-function') {
-      return end - 1;
-    }
-    if (pv.type === 'rparen') {
-      let depth = 0, i = end - 1;
-      for (; i >= 0; i--) {
-        if (t[i].type === 'rparen') depth++;
-        else if (t[i].type === 'lparen') { depth--; if (depth === 0) break; }
-      }
-      if (i > 0 && t[i - 1].type === 'function') i--; // include the function name
-      return i;
-    }
-    return end - 1;
-  }
-
   // True only if toks is already a single fully-enclosing ( ... ) group.
   _isWrappedGroup(toks) {
     if (toks.length < 2 || toks[0].type !== 'lparen') return false;
@@ -765,7 +884,7 @@ class Calculator {
     // Only the immediately-preceding operand becomes the numerator (like the real
     // device: "ce nombre devient le numérateur") — not the whole expression to the
     // left. So 4/5 + 6 [n/d] 5 gives 4/5 + 6/5, not (4/5+6)/5.
-    const start = this._operandStart(this.cursorPos);
+    const start = Evaluator._operandStart(this.tokens, this.cursorPos);
 
     // Wrap that operand in parens (unless already a single group) so it forms a
     // distinct box: the display strips the outer parens, and ▲/▼ can move between boxes.
@@ -850,6 +969,7 @@ class Calculator {
       this._notify();
       return;
     }
+    if (this._editNumberAtCursor('.')) return;
     const prev = this.tokens[this.cursorPos - 1];
     if (prev && prev.type === 'number') {
       if (!prev.value.includes('.')) prev.value += '.';
@@ -872,7 +992,14 @@ class Calculator {
 
     const prev = this.tokens[this.cursorPos - 1];
     if (prev && prev.type === 'number') {
-      prev.value = prev.value.startsWith('-') ? prev.value.slice(1) : '-' + prev.value;
+      const start = this.cursorPos - 1;
+      if (this.tokens[start - 1]?.type === 'unary-minus') {
+        this.tokens.splice(start - 1, 1);
+        this.cursorPos--;
+      } else {
+        this.tokens.splice(start, 0, { type: 'unary-minus' });
+        this.cursorPos++;
+      }
       this._notify();
       return;
     }
@@ -882,25 +1009,11 @@ class Calculator {
   }
 
   _inputSquared() {
-    if (!this.tokens.length && !this.justCalculated) return;
-    if (this.justCalculated) {
-      this.tokens = [{ type: 'constant', value: 'Ans' }];
-      this.result = null; this.justCalculated = false; this.cursorPos = 1;
-    }
-    this.tokens.splice(this.cursorPos, 0, { type: 'operator', value: '^' }, { type: 'number', value: '2' });
-    this.cursorPos += 2;
-    this._notify();
+    this._inputPostfix('square');
   }
 
   _inputInverse() {
-    if (!this.tokens.length && !this.justCalculated) return;
-    if (this.justCalculated) {
-      this.tokens = [{ type: 'constant', value: 'Ans' }];
-      this.result = null; this.justCalculated = false; this.cursorPos = 1;
-    }
-    this.tokens.splice(this.cursorPos, 0, { type: 'operator', value: '^' }, { type: 'number', value: '-1' });
-    this.cursorPos += 2;
-    this._notify();
+    this._inputPostfix('inverse');
   }
 
   _inputExponent() {
@@ -934,7 +1047,11 @@ class Calculator {
   // ----- Calculator operations -----
 
   _toggleFracDisplay() {
-    this.fracDisplay = !this.fracDisplay;
+    this.fracDisplay = this.presentation === 'decimal' || (!this.presentation && !this.fracDisplay);
+    this.presentation = null;
+    if (this.justCalculated && this.history.length) {
+      Object.assign(this.history[this.history.length - 1], { fracDisplay: this.fracDisplay, presentation: null });
+    }
     this._notify();
   }
 
@@ -944,34 +1061,19 @@ class Calculator {
   }
 
   _inputXRoot() {
-    if (this.justCalculated) {
-      // Ans becomes the radicand; cursor placed inside (1/ ) so user types the index.
-      this.tokens = [
-        { type: 'constant', value: 'Ans' },
-        { type: 'operator', value: '^' },
-        { type: 'lparen' },
-        { type: 'number',   value: '1' },
-        { type: 'operator', value: '/' },
-        { type: 'rparen' },
-      ];
-      this.result = null; this.justCalculated = false; this.cursorPos = 5;
-      this._notify();
-      return;
+    if (this.error) this.clear();
+    if (this.justCalculated || !this.tokens.length) {
+      this.tokens = [{ type: 'constant', value: 'Ans' }];
+      this.result = null; this.justCalculated = false; this.cursorPos = 1;
     }
-    // Take the index (already typed before cursor), restructure as radicand^(1/index)
-    // Cursor moves to 0 so the user types the radicand first.
-    const indexTokens = this.tokens.splice(0, this.cursorPos);
-    const afterTokens  = this.tokens.splice(0);
-    this.tokens = [
-      ...afterTokens,
-      { type: 'operator', value: '^' },
+    const index = this.tokens[this.cursorPos - 1];
+    if (!index || !['number', 'constant', 'rparen', 'postfix-function'].includes(index.type)) return;
+    this.tokens.splice(this.cursorPos, 0,
+      { type: 'operator', value: 'nthroot' },
       { type: 'lparen' },
-      { type: 'number',   value: '1' },
-      { type: 'operator', value: '/' },
-      ...indexTokens,
       { type: 'rparen' },
-    ];
-    this.cursorPos = 0;
+    );
+    this.cursorPos += 2;
     this._notify();
   }
 
@@ -985,15 +1087,27 @@ class Calculator {
     for (let i = 0; i < openCount; i++) toks.push({ type: 'rparen' });
 
     try {
-      const value  = Evaluator.evaluate(toks, this.angleMode, this.ans, this.memory);
+      const value  = Evaluator.evaluate(toks, this.angleMode, this.ans, this.memory, this.printMode);
       const result = Evaluator.formatResult(value);
 
-      this.history.push({ tokens: JSON.parse(JSON.stringify(this.tokens)), result });
+      let end = toks.length - 1;
+      while (end >= 0 && toks[end].type === 'rparen') end--;
+      const percent = end >= 0 && toks[end].value === 'topercent';
+      const dmsMode = end >= 0 && toks[end].value === 'toDms' ? this.angleMode : null;
+      const presentation = this._resultPresentation(toks, end, value);
+      this.history.push({
+        tokens: JSON.parse(JSON.stringify(this.tokens)), result, rawValue: value, percent, dmsMode, presentation,
+        printMode: this.printMode, notation: this.notation, decimalPlaces: this.decimalPlaces,
+        fracDisplay: this.fracDisplay, fracMixed: this.fracMixed,
+      });
       if (this.history.length > 50) this.history.shift();
       this.historyIndex   = -1;
-      this.ans            = result;
+      this.ans            = String(value);
       this.result         = result;
       this.rawValue       = value;
+      this.resultIsPercent = percent;
+      this.resultDmsMode = dmsMode;
+      this.presentation = presentation;
       this.error          = null;
       this.openParenCount = 0;
       this.cursorPos      = this.tokens.length;
@@ -1013,14 +1127,58 @@ class Calculator {
     this.error          = null;
     this.openParenCount = 0;
     this.cursorPos      = 0;
+    this.numberOffset   = null;
+    this.insertActive   = false;
     this.justCalculated = false;
     this.historyIndex   = -1;
+    this.historyDraft   = null;
+    this.resultIsPercent = false;
+    this.presentation = null;
+    this.resultDmsMode  = null;
     this._notify();
+  }
+
+  _clearKey() {
+    if (this.error) {
+      this.error = null;
+      this._notify();
+    } else if (this.tokens.length === 0 && this.history.length) {
+      this._navigateHistory('up');
+    } else {
+      this.clear();
+    }
   }
 
   _delete() {
     if (this.error) { this.error = null; this._notify(); return; }
     if (this.justCalculated) { this.clear(); return; }
+    if (this.numberOffset !== null) {
+      const token = this.tokens[this.cursorPos];
+      const offset = this.numberOffset;
+      token.value = token.value.slice(0, offset) + token.value.slice(offset + 1);
+      if (offset >= token.value.length) {
+        this.numberOffset = null;
+        this.cursorPos++;
+      }
+      this._notify();
+      return;
+    }
+    const enclosed = this._enclosingParens(this.cursorPos);
+    if (enclosed && enclosed.open + 1 === enclosed.close &&
+        this._removeEmptyFractionBox(enclosed)) return;
+
+    const current = this.tokens[this.cursorPos];
+    if (current?.type === 'number' && current.value.length > 1) {
+      current.value = current.value.slice(1);
+      this._notify();
+      return;
+    }
+    if (current && !['lparen', 'rparen'].includes(current.type)) {
+      const withOpening = current.type === 'function' && this.tokens[this.cursorPos + 1]?.type === 'lparen';
+      this.tokens.splice(this.cursorPos, withOpening ? 2 : 1);
+      this._notify();
+      return;
+    }
     if (this.cursorPos === 0) return;
 
     const prev = this.tokens[this.cursorPos - 1];
@@ -1052,6 +1210,46 @@ class Calculator {
     this._notify();
   }
 
+  _removeEmptyFractionBox({ open, close }) {
+    const tokens = this.tokens;
+    if (tokens[open - 1]?.value !== 'frac' || tokens[open - 2]?.type !== 'rparen') return false;
+    const numerator = this._enclosingParens(open - 2);
+    if (!numerator || numerator.close !== open - 2) return false;
+
+    const wrapper = this._enclosingParens(numerator.open);
+    const mixed = wrapper && wrapper.close === close + 1 && tokens[numerator.open - 1]?.value === 'mixed';
+    const kept = mixed ? [tokens[wrapper.open + 1]] : tokens.slice(numerator.open + 1, numerator.close);
+    const start = mixed ? wrapper.open : numerator.open;
+    const end = mixed ? wrapper.close : close;
+    tokens.splice(start, end - start + 1, ...kept);
+    this.cursorPos = start + kept.length;
+    this._notify();
+    return true;
+  }
+
+  _startInsertion() {
+    if (this.justCalculated) return;
+    this.insertActive = true;
+    this._notify();
+  }
+
+  _editNumberAtCursor(character) {
+    const token = this.tokens[this.cursorPos];
+    if (token?.type !== 'number') { this.insertActive = false; return false; }
+    const offset = this.numberOffset ?? 0;
+    const insert = this.insertActive;
+    this.insertActive = false;
+    if (character === '.' && token.value.includes('.') && (insert || token.value[offset] !== '.')) return true;
+    token.value = token.value.slice(0, offset) + character + token.value.slice(offset + (insert ? 0 : 1));
+    if (offset + 1 < token.value.length) this.numberOffset = offset + 1;
+    else {
+      this.numberOffset = null;
+      this.cursorPos++;
+    }
+    this._notify();
+    return true;
+  }
+
   // ----- Mode / navigation -----
 
   _on() {
@@ -1060,29 +1258,55 @@ class Calculator {
   }
 
   _off() {
+    this._quit();
     this.isOff = true;
-    this.tokens = [];
-    this.result = null;
-    this.error  = null;
-    this._notify();
+    this.clear();
   }
 
   _toggleSecond() {
-    this.secondActive = !this.secondActive;
-    document.body.classList.toggle('second-active', this.secondActive);
-    const btn = document.getElementById('secondBtn');
-    if (btn) btn.classList.toggle('active', this.secondActive);
+    this._setSecond(!this.secondActive);
     this._notify();
   }
 
-  _cycleAngleMode() {
-    const modes = ['DEG', 'RAD', 'GRAD'];
-    this.angleMode = modes[(modes.indexOf(this.angleMode) + 1) % 3];
+  _setSecond(active) {
+    this.secondActive = active;
+    if (!this.displayManager) return;
+    document.body.classList.toggle('second-active', active);
+    const btn = document.getElementById('secondBtn');
+    if (btn) btn.classList.toggle('active', active);
+  }
+
+  _quit() {
+    this.menuState = null;
+    this.dataTools?.close();
+    if (this.constantDraft) {
+      Object.assign(this, this.constantDraft);
+      this.constantDraft = null;
+    }
     this._notify();
+  }
+
+  _changeContrast(direction) {
+    this.contrast = Math.max(-3, Math.min(3, this.contrast + direction));
+    this._notify();
+  }
+
+  _captureEntry() {
+    return Object.fromEntries(['tokens', 'result', 'rawValue', 'resultIsPercent', 'resultDmsMode', 'presentation', 'error', 'cursorPos', 'numberOffset', 'insertActive',
+      'justCalculated', 'openParenCount'].map(key => [key, this[key]]));
+  }
+
+  _restoreHistoryDraft() {
+    if (!this.historyDraft) return;
+    Object.assign(this, this.historyDraft);
+    this.historyDraft = null;
+    this.historyIndex = -1;
   }
 
   _navigateHistory(dir) {
     if (!this.history.length) return;
+
+    if (!this.historyDraft) this.historyDraft = this._captureEntry();
 
     if (dir === 'up') {
       if (this.historyIndex < this.history.length - 1) this.historyIndex++;
@@ -1091,30 +1315,124 @@ class Calculator {
     }
 
     if (this.historyIndex === -1) {
-      this.tokens = [];
-      this.result = null;
+      this._restoreHistoryDraft();
     } else {
       const entry   = this.history[this.history.length - 1 - this.historyIndex];
       this.tokens   = JSON.parse(JSON.stringify(entry.tokens));
       this.result   = entry.result;
+      this.rawValue = entry.rawValue ?? Number(entry.result);
+      this.resultIsPercent = Boolean(entry.percent);
+      this.resultDmsMode = entry.dmsMode ?? null;
+      this.presentation = entry.presentation ?? null;
+      this.error = null;
+      this.openParenCount = this._countOpenParens();
+      this.cursorPos = this.tokens.length;
+      this.numberOffset = null;
+      this.insertActive = false;
+      this.justCalculated = false;
     }
-
-    this.openParenCount = this._countOpenParens();
-    this.cursorPos      = this.tokens.length;
-    this.justCalculated = false;
     this._notify();
+  }
+
+  _pasteHistory() {
+    const entry = this.tokens;
+    for (let missing = this._countOpenParens(); missing > 0; missing--) entry.push({ type: 'rparen' });
+    this._restoreHistoryDraft();
+    if (this.justCalculated) this.clear();
+    this.tokens.splice(this.cursorPos, 0, ...entry);
+    this.cursorPos += entry.length;
+    this.openParenCount = this._countOpenParens();
+    this._notify();
+  }
+
+  _moveToBoundary(position) {
+    if (this.justCalculated) return;
+    this.cursorPos = position;
+    this.numberOffset = null;
+    this.insertActive = false;
+    this._notify();
+  }
+
+  _toggleConstantOperation() {
+    if (this.constantOperation || this.constantDraft) {
+      this.constantOperation = null;
+      this._quit();
+      return;
+    }
+    this.constantDraft = this._captureEntry();
+    this.clear();
+    this.tokens = [{ type: 'constant', value: 'Ans' }];
+    this.cursorPos = 1;
+    this._notify();
+  }
+
+  _runCalculation() {
+    if (this.historyDraft) { this._pasteHistory(); return; }
+    if (this.constantDraft) {
+      if (this.tokens[0]?.value !== 'Ans' || this.tokens.length < 3) {
+        this.error = 'SYNTAX ERROR';
+        this._notify();
+        return;
+      }
+      const operation = this.tokens.slice(1);
+      this._quit();
+      this.constantOperation = operation;
+      this._notify();
+      return;
+    }
+    if (this.constantOperation && !this.error) {
+      const args = this.justCalculated || !this.tokens.length ? [{ type: 'constant', value: 'Ans' }] : [...this.tokens];
+      if (!this.justCalculated && this.tokens.length) {
+        for (let count = this._countOpenParens(); count > 0; count--) args.push({ type: 'rparen' });
+      }
+      this.tokens = [{ type: 'lparen' }, ...args, { type: 'rparen' }, ...this.constantOperation.map(token => ({ ...token }))];
+      this.cursorPos = this.tokens.length;
+    }
+    this._calculate();
+  }
+
+  _displayDecimal() {
+    if (this.rawValue === null || (this.notation === 'NORM' && this.decimalPlaces === null)) return this.result;
+    if (this.notation === 'NORM') return this.rawValue.toFixed(this.decimalPlaces);
+    if (this.notation === 'SCI' || this.rawValue === 0) {
+      return this.rawValue.toExponential(this.decimalPlaces ?? 9).replace('e+', 'E').replace('e', 'E');
+    }
+    const power = Number(this.rawValue.toExponential().split('e')[1]);
+    let exponent = Math.floor(power / 3) * 3;
+    let coefficient = Number(this.rawValue.toExponential().split('e')[0]) * 10 ** (power - exponent);
+    const places = this.decimalPlaces ?? Math.max(0, 9 - (power - exponent));
+    if (Number(coefficient.toFixed(places)) >= 1000 || Number(coefficient.toFixed(places)) <= -1000) {
+      coefficient /= 1000;
+      exponent += 3;
+    }
+    return coefficient.toFixed(places) + 'E' + exponent;
   }
 
   // ----- Cursor -----
 
   _cursorLeft() {
     if (this.justCalculated) return;
-    if (this.cursorPos > 0) { this.cursorPos--; this._notify(); }
+    if (this.numberOffset !== null) {
+      this.numberOffset = this.numberOffset > 1 ? this.numberOffset - 1 : null;
+    } else if (this.cursorPos > 0) {
+      const previous = this.tokens[--this.cursorPos];
+      if (previous.type === 'number' && previous.value.length > 1) this.numberOffset = previous.value.length - 1;
+    }
+    this.insertActive = false;
+    this._notify();
   }
 
   _cursorRight() {
     if (this.justCalculated) return;
     if (this.cursorPos >= this.tokens.length) return;
+    this.insertActive = false;
+    const current = this.tokens[this.cursorPos];
+    if (current.type === 'number' && (this.numberOffset ?? 0) + 1 < current.value.length) {
+      this.numberOffset = (this.numberOffset ?? 0) + 1;
+      this._notify();
+      return;
+    }
+    this.numberOffset = null;
     const t = this.tokens, p = this.cursorPos;
     // Exiting a mixed number: its denominator ) is followed by the wrapper ) — skip both.
     if (t[p] && t[p].type === 'rparen' && t[p + 1] && t[p + 1].type === 'rparen') {
@@ -1191,19 +1509,30 @@ class Calculator {
 
   // ----- New features -----
 
-  _toggleFracMixed() {
-    this.fracMixed = !this.fracMixed;
-    this._notify();
+  _inputFormatConversion(name) {
+    const previous = this.justCalculated ? this.presentation ?? (this.fracDisplay ? 'exact' : 'decimal') : null;
+    const before = this.justCalculated ? 1 : this.cursorPos;
+    this._inputPostfix(name);
+    if (this.cursorPos > before) this.tokens[this.cursorPos - 1].presentation = previous;
+  }
+
+  _resultPresentation(tokens, end, value) {
+    const decimalInput = tokens.some(token => token.type === 'number' && /[.eE]/.test(token.value));
+    const conversion = tokens[end];
+    if (conversion?.value === 'fractionDecimal') {
+      if ((Evaluator.toFraction(value)?.d ?? 1) <= 1) return conversion.presentation ?? null;
+      const previous = conversion.presentation ?? (decimalInput ? 'decimal' : 'exact');
+      return previous === 'decimal' ? 'fraction' : 'decimal';
+    }
+    if (conversion?.value === 'improperMixed') return conversion.presentation === 'mixed' ? 'fraction' : 'mixed';
+    return decimalInput ? 'decimal' : null;
   }
 
   _toPercent() {
-    const val = this.rawValue !== null ? this.rawValue : parseFloat(this.result);
-    if (isNaN(val) || val === null) return;
-    const pct = val * 100;
-    this.rawValue = pct;
-    this.result   = Evaluator.formatResult(pct);
-    this.justCalculated = true;
-    this._notify();
+    if (this.error) return;
+    const convertingResult = this.justCalculated;
+    this._inputPostfix('topercent');
+    if (convertingResult) this._calculate();
   }
 
   _inputComma() {
@@ -1220,49 +1549,116 @@ class Calculator {
       this.tokens = [{ type: 'constant', value: 'Ans' }];
       this.result = null; this.justCalculated = false; this.cursorPos = 1;
     }
-    if (this.cursorPos === 0) {
+    const prev = this.tokens[this.cursorPos - 1];
+    if (!prev || !['number', 'constant', 'rparen', 'postfix-function'].includes(prev.type)) {
       this._inputFunction(name);
       return;
     }
-    const before = this.tokens.splice(0, this.cursorPos);
-    const after  = this.tokens.splice(0);
-    this.tokens = [
+    if (name === 'nPr' || name === 'nCr') {
+      this._inputOperator(name);
+      return;
+    }
+    let start = Evaluator._operandStart(this.tokens, this.cursorPos);
+    if (this.tokens[start - 1]?.type === 'unary-minus') start--;
+    const first = this.tokens.slice(start, this.cursorPos);
+    this.tokens.splice(start, first.length,
       { type: 'function', value: name },
       { type: 'lparen' },
-      ...before,
+      ...first,
       { type: 'comma' },
-      ...after,
-    ];
-    this.cursorPos = 2 + before.length + 1;
+      { type: 'rparen' },
+    );
+    this.cursorPos += 3;
     this._notify();
   }
 
   _openPrbMenu() {
-    this.menuState = {
-      type: 'prb',
-      title: 'PRB',
-      items: [
+    this._openTabs('prb', [
+      { title: 'PRB', items: [
         { label: 'nPr',      action: () => this._inputBinaryFunc('nPr') },
         { label: 'nCr',      action: () => this._inputBinaryFunc('nCr') },
         { label: '!',        action: () => this._inputPostfix('factorial') },
-        { label: 'randInt(', action: () => this._inputFunction('randint') },
+      ] },
+      { title: 'RAND', items: [
         { label: 'rand',     action: () => this._inputConstant('rand') },
-      ],
-      selected: 0,
-    };
+        { label: 'randInt(', action: () => this._inputFunction('randint') },
+      ] },
+    ]);
+  }
+
+  _openTabs(type, tabs) {
+    this.menuState = { type, tabs, tabIndex: 0, selected: 0, ...tabs[0] };
     this._notify();
   }
 
+  _openModeMenu() {
+    const settings = [
+      ['angleMode', 'Angle', ['DEG', 'RAD', 'GRAD']],
+      ['notation', 'Notation', ['NORM', 'SCI', 'ENG']],
+      ['decimalPlaces', 'Décimales', [null, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]],
+      ['printMode', 'Affichage', ['CLASSIC', 'MATHPRINT']],
+    ];
+    this._openTabs('mode', settings.map(([field, title, values]) => ({
+      title,
+      field,
+      values,
+      items: values.map(value => ({
+        label: (this[field] === value ? '✓ ' : '') + (value ?? 'FLOAT'),
+        action: () => { this[field] = value; },
+      })),
+    })));
+    this.menuState.selected = settings[0][2].indexOf(this.angleMode);
+    this._notify();
+  }
+
+  _confirm(title, action, noFirst = false) {
+    const yes = { label: 'Oui', action };
+    const no = { label: 'Non', action: () => {} };
+    this.menuState = { type: 'confirm', title, items: noFirst ? [no, yes] : [yes, no], selected: 0 };
+    this._notify();
+  }
+
+  _clearVariables() {
+    for (const key of Object.keys(this.memory)) this.memory[key] = 0;
+  }
+
+  _reset() {
+    this.dataTools?.reset();
+    this._setSecond(false);
+    const { displayManager, secondScreen, dataTools } = this;
+    Object.assign(this, new Calculator(), { displayManager, secondScreen, dataTools });
+  }
+
+  _selectVariable() {
+    const names = Object.keys(this.memory);
+    const last = this.variablePos;
+    if (last !== null && last === this.cursorPos - 1 && names.includes(this.tokens[last]?.value)) {
+      this.tokens[last].value = names[(names.indexOf(this.tokens[last].value) + 1) % names.length];
+      this._notify();
+    } else {
+      this._inputConstant(names[0]);
+      this.variablePos = this.cursorPos - 1;
+    }
+  }
+
+  _currentValue() {
+    if (this.justCalculated && this.rawValue !== null) return this.rawValue;
+    if (!this.tokens.length) return Number(this.ans);
+    const tokens = [...this.tokens];
+    for (let missing = this._countOpenParens(); missing > 0; missing--) tokens.push({ type: 'rparen' });
+    return Evaluator.evaluate(tokens, this.angleMode, this.ans, this.memory, this.printMode);
+  }
+
   _openStoMenu() {
-    const vars = ['x', 'y', 'z', 't', 'a', 'b', 'c'];
+    const vars = Object.keys(this.memory);
     this.menuState = {
       type: 'sto',
       title: 'STO→',
       items: vars.map(v => ({
         label: v,
         action: () => {
-          const val = this.rawValue !== null ? this.rawValue : parseFloat(this.result) || 0;
-          this.memory[v] = val;
+          try { this.memory[v] = this._currentValue(); }
+          catch (error) { this.error = error instanceof CalcError ? error.type : 'SYNTAX ERROR'; }
         },
       })),
       selected: 0,
@@ -1271,38 +1667,52 @@ class Calculator {
   }
 
   _openRclMenu() {
-    const vars = ['x', 'y', 'z', 't', 'a', 'b', 'c'];
+    const vars = Object.keys(this.memory);
     this.menuState = {
       type: 'rcl',
       title: 'RCL',
       items: vars.map(v => ({
-        label: v,
-        action: () => this._inputConstant(v),
+        label: v + '=' + Evaluator.formatResult(this.memory[v]),
+        action: () => this._insertValue(this.memory[v]),
       })),
       selected: 0,
     };
     this._notify();
   }
 
+  _insertValue(value) {
+    if (this.error || this.justCalculated) this.clear();
+    this.tokens.splice(this.cursorPos++, 0, { type: 'number', value: String(value) });
+    this._notify();
+  }
+
   _openAngleMenu() {
-    this.menuState = {
-      type: 'angle',
-      title: 'ANGLE',
-      items: [
-        { label: '°',      action: () => {} },
-        { label: "'",      action: () => {} },
-        { label: '"',      action: () => {} },
-        { label: 'DMS',    action: () => { this.dmsMode = true; this._notify(); } },
-        { label: 'r',      action: () => {} },
-        { label: 'g',      action: () => {} },
+    this._openTabs('angle', [
+      { title: 'DMS', items: [
+        { label: '°',      action: () => this._inputPostfix('angleDeg') },
+        { label: '′',      action: () => this._inputPostfix('angleMin') },
+        { label: '″',      action: () => this._inputPostfix('angleSec') },
+        { label: 'r',      action: () => this._inputPostfix('angleRad') },
+        { label: 'g',      action: () => this._inputPostfix('angleGrad') },
+        { label: '→DMS',   action: () => this._inputDms() },
+      ] },
+      { title: 'R↔P', items: [
         { label: 'R▶Pr(',  action: () => this._inputFunction('R_Pr') },
         { label: 'R▶Pθ(',  action: () => this._inputFunction('R_Pt') },
         { label: 'P▶Rx(',  action: () => this._inputFunction('P_Rx') },
         { label: 'P▶Ry(',  action: () => this._inputFunction('P_Ry') },
-      ],
-      selected: 0,
-    };
-    this._notify();
+      ] },
+    ]);
+  }
+
+  _inputDms() {
+    if (this.justCalculated && this.rawValue !== null) {
+      this.tokens = [{ type: 'number', value: String(this.rawValue) }];
+      this.cursorPos = 1;
+      this.justCalculated = false;
+      this.result = null;
+    }
+    this._inputPostfix('toDms');
   }
 
   _openMathMenu() {
@@ -1341,6 +1751,37 @@ class Calculator {
 
   _handleMenuKey(action, raw) {
     const menu = this.menuState;
+    if (menu.type === 'mode') {
+      if (action === 'up' || action === 'down') {
+        const step = action === 'down' ? 1 : -1;
+        menu.tabIndex = Math.max(0, Math.min(menu.tabs.length - 1, menu.tabIndex + step));
+        Object.assign(menu, menu.tabs[menu.tabIndex]);
+        menu.selected = menu.values.indexOf(this[menu.field]);
+        this._notify();
+        return;
+      }
+      if (action === 'left' || action === 'right') {
+        const step = action === 'right' ? 1 : -1;
+        menu.selected = Math.max(0, Math.min(menu.items.length - 1, menu.selected + step));
+        this._notify();
+        return;
+      }
+      if (action === 'calculate') {
+        this[menu.field] = menu.values[menu.selected];
+        menu.items.forEach((item, index) => {
+          item.label = (index === menu.selected ? '✓ ' : '') + (menu.values[index] ?? 'FLOAT');
+        });
+        this._notify();
+        return;
+      }
+    }
+    if (menu.tabs && (action === 'left' || action === 'right')) {
+      const step = action === 'right' ? 1 : -1;
+      menu.tabIndex = (menu.tabIndex + step + menu.tabs.length) % menu.tabs.length;
+      Object.assign(menu, menu.tabs[menu.tabIndex], { selected: 0 });
+      this._notify();
+      return;
+    }
     // Number key 1-N: select and execute
     if (!action && raw) {
       const idx = parseInt(raw) - 1;
@@ -1382,12 +1823,30 @@ class DisplayManager {
   constructor() {
     this.els = {
       indicators: document.getElementById('indicatorsDisplay'),
+      screen:     document.getElementById('screen'),
+      history:    document.getElementById('historyDisplay'),
+      historyExpression: document.getElementById('historyExpression'),
+      historyResult: document.getElementById('historyResult'),
       previous:   document.getElementById('previousDisplay'),
       main:       document.getElementById('mainDisplay'),
     };
   }
 
   update(calc) {
+    const { main, previous, indicators } = this.els;
+    const dataView = calc.dataTools?.active && !calc.menuState;
+    const multiView = !calc.isOff && !dataView && !calc.menuState;
+    this.els.screen.classList.toggle('multiview', multiView);
+    this.els.screen.classList.toggle('history-selected', multiView && calc.historyIndex >= 0);
+    this._renderHistory(calc, multiView);
+    if (main.style) {
+      main.style.fontSize = dataView ? '0.83em' : '';
+      previous.style.whiteSpace = dataView ? 'pre-wrap' : calc.menuState ? 'normal' : '';
+      previous.style.textAlign = dataView ? 'left' : '';
+      previous.style.fontFamily = dataView ? 'monospace' : '';
+      if (indicators.parentElement) indicators.parentElement.style.filter =
+        calc.contrast ? `contrast(${1 + calc.contrast * 0.12})` : '';
+    }
     if (calc.isOff) {
       this.els.indicators.innerHTML = '';
       this.els.previous.textContent = '';
@@ -1395,9 +1854,36 @@ class DisplayManager {
       this.els.main.classList.remove('error');
       return;
     }
+    if (dataView) {
+      const screen = calc.dataTools.render();
+      indicators.textContent = screen.title + (calc.secondActive ? '  2nd' : '');
+      previous.textContent = screen.expression;
+      main.textContent = screen.result;
+      main.classList.toggle('error', Boolean(screen.error));
+      return;
+    }
     this._renderIndicators(calc);
     this._renderExpression(calc);
     this._renderResult(calc);
+  }
+
+  _renderHistory(calc, visible) {
+    const { history, historyExpression, historyResult } = this.els;
+    // The completed or selected entry already occupies the active two rows.
+    const offset = calc.historyIndex >= 0 ? calc.historyIndex + 1 : Number(calc.justCalculated);
+    const entry = visible ? calc.history[calc.history.length - 1 - offset] : null;
+    history.hidden = !entry;
+    if (!entry) {
+      historyExpression.textContent = '';
+      historyResult.textContent = '';
+      return;
+    }
+    historyExpression.innerHTML = entry.printMode === 'CLASSIC'
+      ? Evaluator._esc(this._tokensToString(entry.tokens)) : this._tokensToStringHTML(entry.tokens);
+    const view = Object.assign(Object.create(calc), entry, {
+      error: null, resultIsPercent: entry.percent, resultDmsMode: entry.dmsMode,
+    });
+    this._renderResult(view, historyResult);
   }
 
   _renderIndicators(calc) {
@@ -1407,7 +1893,8 @@ class DisplayManager {
       { label: 'GRAD', on: calc.angleMode === 'GRAD' },
       { label: '2nd',  on: calc.secondActive },
       { label: 'HYP',  on: calc.hypActive },
-      { label: 'U n/d',on: calc.fracMixed },
+      { label: 'U n/d',on: calc.presentation === 'mixed' || calc.fracMixed },
+      { label: 'K',    on: Boolean(calc.constantDraft || calc.constantOperation) },
     ];
     this.els.indicators.innerHTML = badges
       .map(b => `<span class="indicator-badge${b.on ? '' : ' inactive'}">${b.label}</span>`)
@@ -1417,19 +1904,30 @@ class DisplayManager {
   _renderExpression(calc) {
     if (calc.menuState) {
       const m = calc.menuState;
-      const html = `<span class="menu-title">${m.title}</span> ` +
+      const names = m.tabs ? m.tabs.map((tab, index) => index === m.tabIndex ? `[${tab.title}]` : tab.title).join('  ') : m.title;
+      const html = `<span class="menu-title">${Evaluator._esc(names)}</span> ` +
         m.items.map((item, i) =>
-          `<span class="menu-item${i === m.selected ? ' menu-selected' : ''}">${i + 1}:${item.label}</span>`
+          `<span class="menu-item${i === m.selected ? ' menu-selected' : ''}">${i + 1}:${Evaluator._esc(item.label)}</span>`
         ).join(' ');
       this.els.previous.innerHTML = html;
       return;
     }
-    const showCursor = !calc.justCalculated && !calc.error && !calc.isOff;
-    this.els.previous.innerHTML = this._tokensToStringHTML(calc.tokens, showCursor ? calc.cursorPos : -1);
+    const showCursor = !calc.justCalculated && calc.historyIndex < 0 && !calc.error && !calc.isOff;
+    if (calc.printMode === 'CLASSIC') {
+      const before = this._tokensToString(calc.tokens.slice(0, calc.cursorPos));
+      const after = this._tokensToString(calc.tokens.slice(calc.cursorPos));
+      const offset = showCursor ? calc.numberOffset ?? 0 : 0;
+      const cursor = showCursor ? '<span class="calc-cursor"></span>' : '';
+      this.els.previous.innerHTML = Evaluator._esc(before + after.slice(0, offset)) + cursor + Evaluator._esc(after.slice(offset));
+      return;
+    }
+    const position = showCursor ? calc.cursorPos : -1;
+    const state = { used: false, number: showCursor && calc.numberOffset !== null ? calc.tokens[position] : null,
+      offset: calc.numberOffset };
+    this.els.previous.innerHTML = this._tokensToStringHTML(calc.tokens, position, state);
   }
 
-  _renderResult(calc) {
-    const el = this.els.main;
+  _renderResult(calc, el = this.els.main) {
     if (calc.error) {
       el.textContent = calc.error;
       el.classList.add('error');
@@ -1437,40 +1935,48 @@ class DisplayManager {
     }
     el.classList.remove('error');
     if (calc.result !== null) {
-      if (calc.dmsMode && calc.rawValue !== null) {
-        el.textContent = Evaluator.toDMS(calc.rawValue);
-        calc.dmsMode = false;
+      if (calc.resultDmsMode && calc.rawValue !== null) {
+        el.textContent = Evaluator.toDMS(calc.rawValue, calc.resultDmsMode);
         return;
       }
-      if (calc.fracDisplay && calc.rawValue !== null) {
+      if (calc.resultIsPercent) {
+        el.textContent = `${calc.result}%`;
+        return;
+      }
+      const exact = calc.presentation ? calc.presentation !== 'decimal' : calc.fracDisplay;
+      const classic = calc.printMode === 'CLASSIC';
+      if (exact && calc.rawValue !== null) {
         const pi = Evaluator.toPiMultiple(calc.rawValue);
         if (pi) {
-          el.innerHTML = Evaluator.formatPiHTML(pi);
+          if (classic) {
+            const numerator = `${pi.sign < 0 ? '−' : ''}${pi.n === 1 ? '' : pi.n}π`;
+            el.textContent = pi.d === 1 ? numerator : `${numerator}/${pi.d}`;
+          } else el.innerHTML = Evaluator.formatPiHTML(pi);
           return;
         }
         const sq = Evaluator.toSqrtForm(calc.rawValue);
         if (sq) {
-          el.innerHTML = Evaluator.formatSqrtHTML(sq);
+          if (classic) {
+            const numerator = `${sq.sign < 0 ? '−' : ''}${sq.n === 1 ? '' : sq.n}√(${sq.m})`;
+            el.textContent = sq.d ? `${numerator}/${sq.d}` : numerator;
+          } else el.innerHTML = Evaluator.formatSqrtHTML(sq);
           return;
         }
-        const frac = Evaluator.toFraction(calc.rawValue);
+        let frac = Evaluator.toFraction(calc.rawValue);
         if (frac && frac.d > 1) {
-          if (!calc.fracMixed && frac.whole !== 0) {
+          if (calc.presentation !== 'mixed' && !calc.fracMixed && frac.whole !== 0) {
             const impN = frac.whole * frac.d + frac.n;
-            el.innerHTML = Evaluator.formatFractionHTML({ whole: 0, n: impN, d: frac.d, sign: frac.sign });
-          } else {
-            el.innerHTML = Evaluator.formatFractionHTML(frac);
+            frac = { ...frac, whole: 0, n: impN };
           }
+          if (classic) el.textContent = Evaluator.formatFraction(frac);
+          else el.innerHTML = Evaluator.formatFractionHTML(frac);
           return;
         }
       }
-      el.textContent = calc.result;
+      el.textContent = calc._displayDecimal();
       return;
     }
-    const last = calc.tokens[calc.tokens.length - 1];
-    el.textContent = (last && last.type === 'number') ? last.value
-                   : calc.tokens.length ? ''
-                   : '0';
+    el.textContent = '';
   }
 
   // Like _tokensToString but outputs HTML, rendering frac/sqrt/cbrt/^ specially.
@@ -1525,8 +2031,13 @@ class DisplayManager {
     };
 
     while (i < tokens.length) {
-      if (!s.used && i === cursorIdx) parts.push(cur());
       const t  = tokens[i];
+      if (!s.used && s.number === t && t.type === 'number') {
+        parts.push(e(t.value.slice(0, s.offset)) + cur() + e(t.value.slice(s.offset)));
+        i++;
+        continue;
+      }
+      if (!s.used && !s.number && i === cursorIdx) parts.push(cur());
       const n1 = tokens[i + 1];
       const n2 = tokens[i + 2];
 
@@ -1594,6 +2105,15 @@ class DisplayManager {
         continue;
       }
 
+      if (t.type === 'operator' && t.value === 'nthroot' && n1?.type === 'lparen') {
+        const close = findMatchingRparen(i + 1);
+        const end = close === -1 ? tokens.length : close;
+        const radicand = this._tokensToStringHTML(tokens.slice(i + 2, end), innerCursor(i + 2, end - i - 2), s);
+        parts.push(`√<span class="radical-content">${radicand || '&nbsp;'}</span>`);
+        i = end + 1;
+        continue;
+      }
+
       // ^ → superscript
       if (t.type === 'operator' && t.value === '^') {
         if (n1 && n1.type === 'lparen') {
@@ -1653,11 +2173,13 @@ class DisplayManager {
         continue;
       }
 
-      parts.push(e(this._tokenToText(t)));
+      const label = e(this._tokenToText(t));
+      const isRootIndex = ['number', 'constant'].includes(t.type) && n1?.type === 'operator' && n1.value === 'nthroot';
+      parts.push(isRootIndex ? `<sup>${label}</sup>` : label);
       i++;
     }
 
-    if (!s.used && cursorIdx >= tokens.length) parts.push(cur());
+    if (!s.used && !s.number && cursorIdx >= tokens.length) parts.push(cur());
     return parts.join('');
   }
 
@@ -1671,6 +2193,8 @@ class DisplayManager {
           case 'frac': return '/';
           case 'mixed': return ' ';
           case 'int/': return ' int÷ ';
+          case 'nthroot': return '√';
+          case 'nPr': case 'nCr': return ` ${t.value} `;
           default:     return t.value;
         }
       case 'function':
@@ -1700,6 +2224,17 @@ class DisplayManager {
         switch (t.value) {
           case 'factorial': return '!';
           case 'percent':   return '%';
+          case 'topercent': return '→%';
+          case 'square':    return '²';
+          case 'inverse':   return '⁻¹';
+          case 'angleDeg':  return '°';
+          case 'angleMin':  return '′';
+          case 'angleSec':  return '″';
+          case 'angleRad':  return 'ʳ';
+          case 'angleGrad': return 'ᵍ';
+          case 'toDms':     return '→DMS';
+          case 'fractionDecimal': return '→f↔d';
+          case 'improperMixed': return '→n/d↔U n/d';
           default:          return t.value;
         }
       default: return '';
@@ -1707,45 +2242,7 @@ class DisplayManager {
   }
 
   _tokensToString(tokens) {
-    return tokens.map(t => {
-      switch (t.type) {
-        case 'number':           return t.value;
-        case 'operator':
-          switch (t.value) {
-            case '*':    return '×';
-            case '/':    return '÷';
-            case 'frac': return '/';
-            case 'int/': return ' int÷ ';
-            default:     return t.value;
-          }
-        case 'function':
-          switch (t.value) {
-            case 'asin':  return 'sin⁻¹';
-            case 'acos':  return 'cos⁻¹';
-            case 'atan':  return 'tan⁻¹';
-            case 'exp':   return 'eˣ';
-            case 'pow10': return '10^';
-            case 'cbrt':  return '∛';
-            case 'R_Pr':  return 'R▶Pr';
-            case 'R_Pt':  return 'R▶Pθ';
-            case 'P_Rx':  return 'P▶Rx';
-            case 'P_Ry':  return 'P▶Ry';
-            default:      return t.value;
-          }
-        case 'lparen':           return '(';
-        case 'rparen':           return ')';
-        case 'comma':            return ',';
-        case 'constant':         return t.value;
-        case 'unary-minus':      return '−';
-        case 'postfix-function':
-          switch (t.value) {
-            case 'factorial': return '!';
-            case 'percent':   return '%';
-            default:          return t.value;
-          }
-        default: return '';
-      }
-    }).join('');
+    return tokens.map(token => this._tokenToText(token)).join('');
   }
 }
 
@@ -1767,14 +2264,25 @@ class SecondScreen {
 
   update() {
     if (!this.visible) return;
+    const main = document.getElementById('mainDisplay');
+    const previous = document.getElementById('previousDisplay');
+    const mirror = document.getElementById('ssExpression');
+    const result = document.getElementById('ssResult');
+    const history = document.getElementById('historyDisplay');
+    const historyMirror = document.getElementById('ssHistory');
+    historyMirror.hidden = history.hidden;
+    document.getElementById('ssHistoryExpression').innerHTML = document.getElementById('historyExpression').innerHTML;
+    document.getElementById('ssHistoryResult').innerHTML = document.getElementById('historyResult').innerHTML;
+    this.panel.classList.toggle('multiview', document.getElementById('screen').classList.contains('multiview'));
     document.getElementById('ssIndicators').innerHTML =
       document.getElementById('indicatorsDisplay').innerHTML;
-    document.getElementById('ssExpression').innerHTML =
-      document.getElementById('previousDisplay').innerHTML;
-    document.getElementById('ssResult').innerHTML =
-      document.getElementById('mainDisplay').innerHTML;
-    document.getElementById('ssResult').className =
-      'ss-result' + (document.getElementById('mainDisplay').classList.contains('error') ? ' error' : '');
+    mirror.innerHTML = previous.innerHTML;
+    mirror.style.whiteSpace = previous.style.whiteSpace;
+    mirror.style.fontFamily = previous.style.fontFamily;
+    mirror.style.textAlign = previous.style.textAlign;
+    result.innerHTML = main.innerHTML;
+    result.style.fontSize = main.style.fontSize;
+    result.className = 'ss-result' + (main.classList.contains('error') ? ' error' : '');
   }
 
   _initDrag() {
@@ -1840,23 +2348,36 @@ document.addEventListener('DOMContentLoaded', () => {
 
   calc.displayManager = dm;
   calc.secondScreen   = ss;
+  calc.dataTools      = new DataTools({
+    createEditor: () => Object.assign(new Calculator(), {
+      memory: { ...calc.memory }, ans: calc.ans, angleMode: calc.angleMode, printMode: calc.printMode,
+    }),
+    evaluate: (tokens, x, variables) => Evaluator.evaluate(tokens, calc.angleMode, calc.ans, {
+      ...calc.memory, ...(x === undefined ? {} : { x }), ...variables,
+    }, calc.printMode),
+    formatTokens: tokens => dm._tokensToString(tokens),
+    insertValue: value => calc._insertValue(value),
+  });
   dm.update(calc);
 
-  // Button clicks
-  document.querySelector('.calculator-keys').addEventListener('click', e => {
+  const handleButton = e => {
     const btn = e.target.closest('button');
-    if (!btn) return;
+    if (!btn || (e.currentTarget.classList.contains('calculator-tools') && !btn.dataset.action)) return;
     calc.handleKey(btn.dataset.action, btn.textContent.trim());
-  });
+  };
+  document.querySelector('.calculator-keys').addEventListener('click', handleButton);
+  document.querySelector('.calculator-tools')?.addEventListener('click', handleButton);
 
   // Keyboard support
   document.addEventListener('keydown', e => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
     if (/^\d$/.test(e.key)) { e.preventDefault(); calc.handleKey(undefined, e.key); return; }
     const map = {
       '+': 'addition', '-': 'subtraction', '*': 'multiplication', '/': 'division',
       '^': 'power', '(': 'open-paren', ')': 'close-paren', '.': 'decimal',
       'Enter': 'calculate', 'Backspace': 'delete', 'Escape': 'clear',
-      'ArrowUp': 'up', 'ArrowDown': 'down',
+      'ArrowUp': 'up', 'ArrowDown': 'down', 'ArrowLeft': 'left', 'ArrowRight': 'right',
+      'Delete': 'delete', 'Insert': 'ins', 'x': 'variables',
     };
     const action = map[e.key];
     if (action) { e.preventDefault(); calc.handleKey(action, e.key); }
