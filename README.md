@@ -21,17 +21,20 @@
 - Affichage des puissances en exposant et des racines avec vinculum
 - Navigation par curseur dans l'expression (← →)
 - Historique des calculs (↑ ↓)
-- Modes d'angle : DEG / RAD / GRAD
+- Affichage MultiView sur quatre lignes pour comparer deux calculs successifs
+- Réglages d’angle, de notation et d’affichage dans le menu `mode`
 - Touche `2nd` pour les fonctions secondaires
 - Réponse `Ans` réutilisable
 - Multiplication implicite (`2π`, `3(4+1)`…)
+- Listes `L1` à `L3` et statistiques à une ou deux variables (`data`, `2nd` + `data`)
+- Table de valeurs automatique ou à saisie manuelle (`table`)
+- Stockage et rappel des variables, répétition d’une opération avec `2nd` + `÷`
 - Deux coloris : bleu / rose
 - Deuxième écran flottant
 
-## Ce qui n'est pas implémenté
+## Compatibilité TI-30XS MultiView
 
-- Mode `data` (statistiques)
-- Mode `table`
+Le [comparatif avec la TI-30XS MultiView physique](docs/compatibilite-ti-30xs.md) conserve l’audit de départ, avec les fonctions principales et secondaires de chaque touche et les séquences qui ont servi aux corrections.
 
 ## Lancer en local
 
@@ -43,15 +46,16 @@ python3 -m http.server 8080
 ## Tests
 
 ```bash
-node test.js   # 115 tests
+node test.js
 ```
 
 ## Architecture
 
-Trois fichiers principaux :
+Fichiers principaux :
 
 | Fichier | Rôle |
 |---|---|
 | `index.html` | Layout, boutons avec `data-action` |
 | `javascript.js` | `Evaluator` (parser/évaluateur), `Calculator` (état), `DisplayManager` (DOM) |
+| `data-tools.js` | Éditeur de listes, statistiques et table de valeurs |
 | `style.css` | Layout, thèmes bleu/rose via `data-colorway` |

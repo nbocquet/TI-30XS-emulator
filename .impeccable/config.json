@@ -1,0 +1,18 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "TI-30XS.wgt/index.html",
+          "index.html"
+        ],
+        "createdAt": "2026-12-07T20:59:22.625Z",
+        "reason": "Agent: les deux alertes concernent les coques graphiques imbriquées outer-border et inner-border, sans texte propre. Les libellés restent à l’intérieur des touches, vérifiées dans Chromium à 320 px."
+      }
+    ]
+  }
+}

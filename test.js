@@ -26,6 +26,7 @@ global.document = {
 // file that has no module exports. The file is a local, repo-owned asset — not
 // user-supplied input — so execution is safe.
 const vm = require('vm');
+vm.runInThisContext(require('fs').readFileSync('./data-tools.js', 'utf8'));
 vm.runInThisContext(require('fs').readFileSync('./javascript.js', 'utf8'));
 
 // ── Test runner ───────────────────────────────────────────────────────────────
@@ -330,11 +331,12 @@ describe('Calculator — basic operations', () => {
 // ── Calculator — angle mode ───────────────────────────────────────────────────
 describe('Calculator — angle mode', () => {
   it('default is DEG', () => expect(new Calculator().angleMode).toBe('DEG'));
-  it('mode cycles DEG→RAD→GRAD→DEG', () => {
+  it('mode lets the user select RAD or GRAD from its angle row', () => {
     const calc = new Calculator();
-    calc.handleKey('mode'); expect(calc.angleMode).toBe('RAD');
-    calc.handleKey('mode'); expect(calc.angleMode).toBe('GRAD');
-    calc.handleKey('mode'); expect(calc.angleMode).toBe('DEG');
+    calc.handleKey('mode'); calc.handleKey('right'); calc.handleKey('calculate');
+    expect(calc.angleMode).toBe('RAD');
+    calc.handleKey('right'); calc.handleKey('calculate');
+    expect(calc.angleMode).toBe('GRAD');
   });
   it('sin(90°) DEG = 1', () => {
     const calc = new Calculator();
@@ -345,7 +347,7 @@ describe('Calculator — angle mode', () => {
   });
   it('sin(π/2) RAD = 1', () => {
     const calc = new Calculator();
-    calc.handleKey('mode'); // → RAD
+    calc.handleKey('mode'); calc.handleKey('right'); calc.handleKey('calculate'); calc.handleKey('clear');
     calc.handleKey('sin'); calc.handleKey('pi'); calc.handleKey('division');
     calc.handleKey(undefined,'2'); calc.handleKey('calculate');
     expect(parseFloat(calc.result)).toBeCloseTo(1);
@@ -383,7 +385,8 @@ describe('Calculator — fractions', () => {
   it('n/d inserts frac token',    () => {
     const calc = new Calculator();
     calc.handleKey(undefined,'1'); calc.handleKey('n/d');
-    expect(calc.tokens[1].value).toBe('frac');
+    expect(calc.tokens.some(t => t.type === 'operator' && t.value === 'frac')).toBe(true);
+    expect(calc.tokens[calc.cursorPos].type).toBe('rparen');
   });
   it('1 n/d 4 = 0.25 rawValue',  () => {
     const calc = new Calculator();
@@ -394,25 +397,53 @@ describe('Calculator — fractions', () => {
   it('1 n/d 4 + 1 n/d 4 = 0.5', () => {
     const calc = new Calculator();
     calc.handleKey(undefined,'1'); calc.handleKey('n/d');
-    calc.handleKey(undefined,'4'); calc.handleKey('addition');
+    calc.handleKey(undefined,'4'); calc.handleKey('right'); calc.handleKey('addition');
     calc.handleKey(undefined,'1'); calc.handleKey('n/d');
     calc.handleKey(undefined,'4'); calc.handleKey('calculate');
     expect(calc.rawValue).toBe(0.5);
   });
-  it('U n/d via 2nd+n/d toggles fracMixed', () => {
+  it('2nd+n/d enters a mixed number', () => {
     const calc = new Calculator();
-    expect(calc.fracMixed).toBe(true);
+    calc.handleKey(undefined,'1');
     calc.handleKey('2nd'); calc.handleKey('n/d');
-    expect(calc.fracMixed).toBe(false);
-    calc.handleKey('2nd'); calc.handleKey('n/d');
-    expect(calc.fracMixed).toBe(true);
+    calc.handleKey(undefined,'1'); calc.handleKey('down'); calc.handleKey(undefined,'2');
+    calc.handleKey('calculate');
+    expect(calc.rawValue).toBe(1.5);
   });
-  it('F↔D via 2nd+table toggles fracDisplay', () => {
+  it('2nd+×10ⁿ converts between fraction and mixed-number display', () => {
     const calc = new Calculator();
+    calc.handleKey(undefined, '7'); calc.handleKey('n/d'); calc.handleKey(undefined, '3');
+    calc.handleKey('calculate');
+    calc.handleKey('2nd'); calc.handleKey('exponent');
+    expect(calc.result).toBeNull();
+    calc.handleKey('calculate');
+    expect(calc.presentation).toBe('mixed');
+    calc.handleKey('2nd'); calc.handleKey('exponent');
+    calc.handleKey('calculate');
+    expect(calc.presentation).toBe('fraction');
+  });
+  it('F↔D via 2nd+table converts a fraction after enter', () => {
+    const calc = new Calculator();
+    calc.handleKey(undefined, '2'); calc.handleKey('n/d'); calc.handleKey(undefined, '3');
+    calc.handleKey('calculate');
     calc.handleKey('2nd'); calc.handleKey('table');
-    expect(calc.fracDisplay).toBe(false);
+    expect(calc.result).toBeNull();
+    calc.handleKey('calculate');
+    expect(calc.presentation).toBe('decimal');
     calc.handleKey('2nd'); calc.handleKey('table');
-    expect(calc.fracDisplay).toBe(true);
+    calc.handleKey('calculate');
+    expect(calc.presentation).toBe('fraction');
+  });
+  it('the answer toggle converts π to decimal, f↔d keeps the exact form', () => {
+    const calc = new Calculator();
+    calc.handleKey('pi'); calc.handleKey('calculate');
+    calc.handleKey('2nd'); calc.handleKey('table'); calc.handleKey('calculate');
+    const display = new DisplayManager();
+    display.update(calc);
+    expect(display.els.main.innerHTML).toBe('π');
+    calc.handleKey('toggle-display');
+    display.update(calc);
+    expect(display.els.main.textContent).toBe('3.141592654');
   });
 });
 
@@ -520,11 +551,13 @@ describe('Calculator — xth root', () => {
     calc.handleKey('calculate');
     expect(calc.rawValue).toBeCloseTo(3);
   });
-  it('cursor placed at 0 after xroot (radicand typed first)', () => {
+  it('xroot places the cursor inside the empty radicand after the index', () => {
     const calc = new Calculator();
     calc.handleKey(undefined,'3');
     calc.handleKey('2nd'); calc.handleKey('power');
-    expect(calc.cursorPos).toBe(0);
+    expect(calc.tokens[0]).toEqual(n(3));
+    expect(calc.tokens[calc.cursorPos - 1].type).toBe('lparen');
+    expect(calc.tokens[calc.cursorPos].type).toBe('rparen');
   });
 });
 
@@ -636,11 +669,11 @@ describe('Calculator — delete edge cases', () => {
     calc.handleKey('delete');     // should remove both sin and (
     expect(calc.tokens.length).toBe(0);
   });
-  it('delete at cursorPos=0 does nothing', () => {
+  it('delete removes the character at the start of the expression', () => {
     const calc = new Calculator();
     calc.handleKey(undefined,'5'); calc.handleKey('left');
     calc.handleKey('delete');
-    expect(calc.tokens[0].value).toBe('5');
+    expect(calc.tokens.length).toBe(0);
   });
 });
 
@@ -687,22 +720,21 @@ describe('Calculator — memory', () => {
     calc.menuState.items[0].action(); // store to x
     expect(calc.memory.x).toBe(7);
   });
-  it('RCL recalls variable into expression', () => {
+  it('RCL inserts the saved numeric value into the expression', () => {
     const calc = new Calculator();
     calc.memory.y = 42;
     calc._openRclMenu();
-    calc.menuState.items[1].action(); // recall y — inserts constant token
-    expect(calc.tokens.some(t => t.value === 'y')).toBe(true);
+    calc.handleKey(undefined, '2');
+    expect(calc.tokens[0]).toEqual({ type: 'number', value: '42' });
   });
   it('stored value usable in calculation', () => {
     const calc = new Calculator();
     calc.handleKey(undefined,'6'); calc.handleKey('calculate');
-    calc._openStoMenu();
-    calc.menuState.items[2].action(); // store to z
+    calc.handleKey('sto');
+    calc.handleKey(undefined, '3');
     calc.handleKey('clear');
-    calc.memory.z; // should be 6
-    calc._openRclMenu();
-    calc.menuState.items[2].action(); // recall z
+    calc.handleKey('2nd'); calc.handleKey('sto');
+    calc.handleKey(undefined, '3');
     calc.handleKey('calculate');
     expect(calc.rawValue).toBe(6);
   });
@@ -852,12 +884,246 @@ describe('Calculator — math menu', () => {
 });
 
 describe('Calculator — PRB rand', () => {
-  it('rand item in PRB menu inserts rand constant', () => {
+  it('rand item in the RAND tab inserts the random constant', () => {
     const calc = new Calculator();
     calc.handleKey('probability');
+    calc.handleKey('right');
     expect(calc.menuState.items.some(i => i.label === 'rand')).toBe(true);
-    calc.handleKey(undefined, '5'); // select rand
+    calc.handleKey(undefined, '1');
     expect(calc.tokens[0]).toEqual({type: 'constant', value: 'rand'});
+  });
+});
+
+describe('Régressions de calcul confirmées sur la TI-30XS', () => {
+  function play(keys) {
+    const calc = new Calculator();
+    for (const key of keys) {
+      if (/^\d+$/.test(key)) {
+        for (const digit of key) calc.handleKey(undefined, digit);
+      } else {
+        calc.handleKey(key);
+      }
+    }
+    return calc;
+  }
+
+  const examples = [
+    ['Ans conserve les chiffres non affichés', ['10000000001', 'calculate', 'subtraction', '10000000000', 'calculate'], 1],
+    ['x² après un gabarit met toute la fraction au carré', ['2', 'n/d', '3', 'right', 'squared', 'calculate'], 4 / 9],
+    ['nCr ne capture pas les termes précédents', ['2', 'addition', '5', 'probability', '2', '2', 'calculate'], 12],
+    ['la racine ne capture pas les termes précédents', ['2', 'addition', '3', '2nd', 'power', '27', 'calculate'], 5],
+    ['une racine impaire accepte un radicande négatif', ['3', '2nd', 'power', 'negative', '27', 'calculate'], -3],
+    ['x⁻¹ s’applique après le carré', ['2', 'squared', 'negative-exponent', 'calculate'], 1 / 4],
+    ['x² est évalué avant une négation extérieure', ['negative', '2', 'squared', 'calculate'], -4],
+    ['x² est évalué après une négation entre parenthèses', ['open-paren', 'negative', '2', 'close-paren', 'squared', 'calculate'], 4],
+    ['la conversion en pourcentage met Ans à jour', ['1', 'division', '4', 'calculate', '2nd', 'close-paren', 'multiplication', '2', 'calculate'], 50],
+    ['un nombre qui suit une parenthèse fermante multiplie le groupe', ['open-paren', '2', 'close-paren', '3', 'calculate'], 6],
+  ];
+  for (const [label, keys, result] of examples) {
+    it(label, () => expect(play(keys).rawValue).toBe(result));
+  }
+
+  it('→% fait partie de la saisie avant enter', () => {
+    const calc = play(['0', 'decimal', '2', '2nd', 'close-paren']);
+    expect(calc.result).toBeNull();
+    calc.handleKey('calculate');
+    const display = new DisplayManager();
+    display.update(calc);
+    expect(display.els.main.textContent).toBe('20%');
+  });
+
+  it('la conversion en pourcentage affiche une erreur en cas de dépassement', () => {
+    const calc = play(['1', 'exponent', '307', 'calculate', '2nd', 'close-paren']);
+    expect(calc.error).toBe('OVERFLOW');
+    expect(calc.rawValue).toBeNull();
+  });
+
+  it('une racine paire refuse un radicande négatif', () => {
+    const calc = play(['2', '2nd', 'power', 'negative', '27', 'calculate']);
+    expect(calc.error).toBe('DOMAIN ERROR');
+  });
+
+  it('les appels exigent un séparateur et exactement deux arguments', () => {
+    const comma = { type: 'comma' };
+    expect(() => ev([fn_('min'), lp(), con('π'), n(2), rp()])).toThrow('SYNTAX ERROR');
+    expect(() => ev([fn_('min'), lp(), n(1), comma, rp()])).toThrow('SYNTAX ERROR');
+    expect(() => ev([fn_('min'), lp(), n(1), comma, n(2), comma, n(3), rp()])).toThrow('SYNTAX ERROR');
+    expect(ev([fn_('min'), lp(), n(1), comma, n(2), rp()])).toBe(1);
+  });
+
+  it('la recherche de formes exactes écarte les grandes valeurs et les approximations', () => {
+    expect(Evaluator.toSqrtForm(123456789012.34567)).toBeNull();
+    expect(Evaluator.toSqrtForm(0.70710678)).toBeNull();
+    expect(Evaluator.toPiMultiple(1e16)).toBeNull();
+  });
+
+  it('l’écran représente √2/2 sous forme exacte', () => {
+    const calc = play(['2nd', 'squared', '2', 'close-paren', 'division', '2', 'calculate']);
+    const display = new DisplayManager();
+    display.update(calc);
+    expect(display.els.main.innerHTML).toMatch(/√.+frac-d">2/);
+  });
+
+  it('Classic groupe les puissances de gauche à droite', () => {
+    const tokens = [n(2), op('^'), n(3), op('^'), n(2)];
+    expect(Evaluator.evaluate(tokens, 'DEG', 0, {}, 'CLASSIC')).toBe(64);
+    expect(Evaluator.evaluate(tokens, 'DEG', 0, {}, 'MATHPRINT')).toBe(512);
+  });
+
+  it('un seul signe couvre degrés, minutes et secondes', () => {
+    const angle = ['12', '2nd', 'probability', '1', '30', '2nd', 'probability', '2'];
+    const signed = play(['negative', ...angle, 'calculate']);
+    const subtracted = play(['5', 'subtraction', ...angle, 'calculate']);
+    const seconds = play([...angle, '45', '2nd', 'probability', '3', 'calculate']);
+    expect(signed.rawValue).toBeCloseTo(-12.5);
+    expect(subtracted.rawValue).toBeCloseTo(-7.5);
+    expect(seconds.rawValue).toBeCloseTo(12.5125);
+    expect(new DisplayManager()._tokensToString(signed.tokens)).toBe('−12°30′');
+  });
+
+  it('π marqué en radians vaut 180 en mode DEG', () => {
+    expect(play(['pi', '2nd', 'probability', '4', 'calculate']).rawValue).toBeCloseTo(180);
+  });
+
+  it('→DMS attend enter et garde le format du résultat en mode RAD', () => {
+    const calc = play(['mode', '2', '1', 'decimal', '5', 'calculate', '2nd', 'probability', '6']);
+    expect(calc.result).toBeNull();
+    calc.handleKey('calculate');
+    expect(calc.rawValue).toBe(1.5);
+    expect(calc.history[1].dmsMode).toBe('RAD');
+    const display = new DisplayManager();
+    for (let frame = 0; frame < 2; frame++) {
+      display.update(calc);
+      expect(display.els.main.textContent).toBe('85°56\'37.20937"');
+    }
+    expect(Evaluator.toDMS(1.5, 'DEG')).toBe('1°30\'0"');
+    expect(Evaluator.toDMS(1.5, 'GRAD')).toBe('1°21\'0"');
+  });
+});
+
+describe('Commandes de la TI‑30XS', () => {
+  function play(calc, keys) {
+    keys.forEach(key => {
+      if (/^\d+$/.test(key)) for (const digit of key) calc.handleKey(undefined, digit);
+      else calc.handleKey(key);
+    });
+    return calc;
+  }
+
+  it('désactive 2nd après un chiffre sans fonction secondaire', () => {
+    const calc = play(new Calculator(), ['2nd', '3', 'sin', '1', 'calculate']);
+    expect(calc.rawValue).toBeCloseTo(3 * Math.sin(Math.PI / 180));
+  });
+
+  it('replace le curseur aux extrémités, y compris dans un nombre', () => {
+    const calc = play(new Calculator(), ['123', 'left', '2nd', 'left']);
+    expect(calc.cursorPos).toBe(0);
+    expect(calc.numberOffset).toBeNull();
+    play(calc, ['2nd', 'right']);
+    expect(calc.cursorPos).toBe(calc.tokens.length);
+  });
+
+  it('insère ou supprime le chiffre au milieu d’un nombre', () => {
+    const calc = play(new Calculator(), ['13', 'left', '2nd', 'delete', '2']);
+    expect(calc.tokens[0].value).toBe('123');
+    play(calc, ['left', 'delete', 'calculate']);
+    expect(calc.rawValue).toBe(13);
+  });
+
+  it('supprime le gabarit d’une fraction sans laisser de parenthèse', () => {
+    const calc = play(new Calculator(), ['1', 'n/d', 'delete', '2', 'calculate']);
+    expect(calc.rawValue).toBe(12);
+  });
+
+  it('restaure la valeur exacte sélectionnée et colle l’entrée dans le dénominateur', () => {
+    const calc = play(new Calculator(), ['1', 'division', '2', 'calculate', '1', 'division', '3', 'calculate', 'up', 'up']);
+    expect(calc.rawValue).toBe(1 / 2);
+    calc.clear();
+    play(calc, ['1', 'n/d', '2nd', 'up', 'calculate', 'calculate']);
+    expect(calc.rawValue).toBe(3);
+  });
+
+  it('répète l’opération K sur une saisie puis la désactive', () => {
+    const calc = play(new Calculator(), ['2nd', 'division', 'addition', '3', 'calculate', '4', 'calculate']);
+    expect(calc.rawValue).toBe(7);
+    play(calc, ['calculate']);
+    expect(calc.rawValue).toBe(10);
+    play(calc, ['2nd', 'division', '4', 'calculate']);
+    expect(calc.rawValue).toBe(4);
+  });
+
+  it('stocke la saisie courante et rappelle la valeur par STO', () => {
+    const calc = play(new Calculator(), ['9', 'calculate', '2', 'sto', '1', 'clear', '2nd', 'sto', '1', 'calculate']);
+    expect(calc.memory.x).toBe(2);
+    expect(calc.rawValue).toBe(2);
+  });
+
+  it('conserve les réglages et la mémoire hors tension, puis peut les réinitialiser', () => {
+    const calc = play(new Calculator(), ['5', 'calculate', 'sto', '1', 'mode', 'right', 'calculate', 'clear', '2nd', 'on']);
+    expect(calc.isOff).toBe(true);
+    play(calc, ['on']);
+    expect(calc.memory.x).toBe(5);
+    expect(calc.angleMode).toBe('RAD');
+    expect(calc.history.length).toBe(1);
+    play(calc, ['2nd', '0', '2']);
+    expect(calc.angleMode).toBe('DEG');
+    expect(calc.memory.x).toBe(0);
+    expect(calc.history.length).toBe(0);
+  });
+
+  function calculatorWithData() {
+    const calc = new Calculator();
+    const display = new DisplayManager();
+    calc.dataTools = new DataTools({
+      createEditor: () => new Calculator(),
+      evaluate: (tokens, x, variables) => Evaluator.evaluate(tokens, calc.angleMode, calc.ans, { x, ...variables }),
+      formatTokens: tokens => display._tokensToString(tokens),
+      insertValue: value => calc._insertValue(value),
+    });
+    return calc;
+  }
+
+  it('saisit une liste et atteint les statistiques avec 2nd + data', () => {
+    const calc = play(calculatorWithData(), ['data', '1', 'calculate', '2', 'calculate', '3', 'calculate',
+      '2nd', 'data', '1', 'down', 'calculate']);
+    expect(calc.dataTools.stats.slice(0, 3)).toEqual([['n', 3], ['x̄', 2], ['Sx', 1]]);
+  });
+
+  it('produit la table de x² depuis la touche table', () => {
+    const calc = play(calculatorWithData(), ['table', 'variables', 'squared', 'calculate', 'down', 'down', 'calculate']);
+    expect(calc.dataTools.render().expression).toMatch(/0\s+→\s+0\n\s*1\s+→\s+1\n\s*2\s+→\s+4/);
+    play(calc, ['2nd', 'mode']);
+    expect(calc.dataTools.active).toBeNull();
+  });
+});
+
+describe('Affichage MultiView', () => {
+  it('garde le calcul précédent à côté du résultat courant et pendant la nouvelle saisie', () => {
+    const calc = new Calculator();
+    const display = new DisplayManager();
+    calc.displayManager = display;
+    calc.handleKey(undefined, '7'); calc.handleKey('calculate');
+    expect(display.els.history.hidden).toBe(true);
+    calc.handleKey(undefined, '3'); calc.handleKey('calculate');
+    expect(display.els.history.hidden).toBe(false);
+    expect(display.els.historyExpression.innerHTML).toBe('7');
+    expect(display.els.historyResult.textContent).toBe('7');
+    expect(display.els.main.textContent).toBe('3');
+    calc.handleKey(undefined, '8');
+    expect(display.els.historyResult.textContent).toBe('3');
+    expect(display.els.main.textContent).toBe('');
+    calc.handleKey('mode');
+    expect(display.els.history.hidden).toBe(true);
+  });
+
+  it('conserve le format affiché pour le résultat précédent', () => {
+    const calc = new Calculator();
+    const display = new DisplayManager();
+    calc.displayManager = display;
+    calc.handleKey(undefined, '1'); calc.handleKey('division'); calc.handleKey(undefined, '2');
+    calc.handleKey('calculate'); calc.handleKey('toggle-display');
+    calc.handleKey(undefined, '3');
+    expect(display.els.historyResult.textContent).toBe('0.5');
   });
 });
 
